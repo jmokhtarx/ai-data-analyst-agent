@@ -180,4 +180,4 @@ The system is designed to keep reasoning and computation separate. The LLM is re
 
 The project is also built incrementally, with each major component developed and tested independently before being integrated into the full pipeline.
 
-The goal is to keep the system simple, transparent, and easy to understand without relying on heavy orchestration frameworks or unnecessary infrastructure.
+The goal is to keep the system simple, transparent, and easy to understand without relying on heavy orchestration frameworks or unnecessary infrastructure..
