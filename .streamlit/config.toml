@@ -1,0 +1,23 @@
+[theme]
+base = "dark"
+primaryColor = "#14b8a6"
+backgroundColor = "#0b0f14"
+secondaryBackgroundColor = "#131922"
+textColor = "#e6e9ef"
+borderColor = "#232b36"
+showWidgetBorder = true
+baseRadius = "10px"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+codeFont = "monospace"
+
+[theme.sidebar]
+backgroundColor = "#0f141b"
+secondaryBackgroundColor = "#161d27"
+borderColor = "#1f2630"
+
+[server]
+# Max upload size in MB (Streamlit's default is 200)
+maxUploadSize = 5000
+
+[client]
+toolbarMode = "minimal"

@@ -1,0 +1,6 @@
+.env
+data/
+reports/*.mp4
+__pycache__/
+.pytest_cache/
+.ruff_cache/

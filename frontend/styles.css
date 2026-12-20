@@ -1,0 +1,153 @@
+/* Dark slate + teal theme for the AI Data Analyst UI. */
+
+:root {
+    --bg: #0d1117;
+    --sidebar-bg: #0d1117;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --card-bg: #161b22;
+    --border: #30363d;
+    --accent: #2dd4bf;
+    --user-bubble-bg: #1a3a3a;
+    --active-chat-bg: #1c2128;
+}
+
+html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"],
+[data-testid="stBottomBlockContainer"], [data-testid="stBottom"] {
+    background-color: var(--bg) !important;
+    color: var(--text) !important;
+}
+.main .block-container {
+    padding-top: 2.5rem;
+    max-width: 780px;
+}
+section[data-testid="stSidebar"] {
+    background-color: var(--sidebar-bg) !important;
+    border-right: 1px solid var(--border);
+}
+section[data-testid="stSidebar"] * {
+    color: var(--text);
+}
+h1, h2, h3, h4, p, span, div, label {
+    color: var(--text);
+}
+
+[data-testid="stChatInput"],
+[data-testid="stChatInputContainer"],
+[data-testid="stChatInput"] > div,
+[data-testid="stChatInput"] textarea {
+    background-color: var(--card-bg) !important;
+    border-color: var(--border) !important;
+    box-shadow: none !important;
+}
+[data-testid="stChatInput"] textarea {
+    color: var(--text) !important;
+    border-radius: 16px !important;
+    border: 1px solid var(--border) !important;
+}
+[data-testid="stChatInput"] textarea:focus {
+    border: 1px solid var(--accent) !important;
+    box-shadow: 0 0 0 1px var(--accent) !important;
+}
+[data-testid="stChatInput"] button {
+    background-color: var(--accent) !important;
+    border-radius: 10px !important;
+}
+
+.dataset-card {
+    background-color: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    margin-bottom: 12px;
+}
+.dataset-card h4 {
+    margin: 0 0 6px 0;
+    font-size: 0.9rem;
+    color: var(--accent);
+}
+.dataset-card p {
+    margin: 2px 0;
+    font-size: 0.82rem;
+    color: var(--muted);
+}
+.stButton button {
+    background-color: var(--card-bg) !important;
+    color: var(--text) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 10px !important;
+    text-align: left !important;
+}
+.stButton button:hover {
+    border-color: var(--accent) !important;
+    color: var(--accent) !important;
+}
+[data-testid="stFileUploader"] section {
+    background-color: var(--card-bg) !important;
+    border: 1px dashed var(--border) !important;
+    border-radius: 12px;
+}
+[data-testid="stFileUploaderDropzone"] * {
+    color: var(--muted) !important;
+}
+[data-testid="stTextInput"] input {
+    background-color: var(--card-bg) !important;
+    color: var(--text) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 8px !important;
+}
+[data-testid="stTextInput"] input:focus {
+    border: 1px solid var(--accent) !important;
+    box-shadow: 0 0 0 1px var(--accent) !important;
+}
+[data-testid="stRadio"] label {
+    color: var(--text) !important;
+}
+[data-testid="stExpander"] {
+    background-color: var(--card-bg) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 10px !important;
+}
+[data-testid="stExpander"] summary {
+    color: var(--text) !important;
+}
+
+.chat-row {
+    display: flex;
+    margin-bottom: 14px;
+    width: 100%;
+}
+.chat-row.user {
+    justify-content: flex-end;
+}
+.chat-row.assistant {
+    justify-content: flex-start;
+}
+.bubble {
+    max-width: 70%;
+    padding: 10px 16px;
+    border-radius: 16px;
+    line-height: 1.5;
+    font-size: 0.95rem;
+    white-space: pre-wrap;
+}
+.bubble.user {
+    background-color: var(--user-bubble-bg);
+    color: var(--text);
+    border-bottom-right-radius: 4px;
+}
+.bubble.assistant {
+    background-color: var(--card-bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-bottom-left-radius: 4px;
+}
+
+.welcome-title {
+    text-align: center;
+    margin-top: 3rem;
+}
+.welcome-hint {
+    text-align: center;
+    color: var(--muted) !important;
+}
