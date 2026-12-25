@@ -51,6 +51,8 @@ def _commit_data_and_profile(chat: dict, dataframe, derived: dict) -> None:
     chat.update(derived)
     chat["last_query"] = None
     chat["last_insight"] = None
+    chat["last_result_table"] = None
+    chat["last_analysis_context"] = None
 
 
 def apply_preparation_to_chat(chat: dict, operation: str, **parameters):

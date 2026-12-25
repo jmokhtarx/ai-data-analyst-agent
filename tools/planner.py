@@ -93,7 +93,8 @@ You have access to these tools:
 3. create_chart
    - Purpose: create a chart and save it as an image.
    - Arguments:
-     - chart_type: one of "bar", "line", "histogram", "scatter", "pie", "heatmap"
+     - chart_type: optional; if omitted, the application selects a type from the question and column types.
+       If supplied, use one of "bar", "line", "histogram", "scatter", "pie", "heatmap".
      - x_column: name of the column for the x-axis (not needed for heatmap)
      - y_column: name of the column for the y-axis (required for bar/line/scatter/pie, omit for histogram and heatmap)
      - use_last_query: true only when charting a previous calculated result; use its output column names.
@@ -203,6 +204,8 @@ Chart type selection is important - match the request to the RIGHT chart_type:
 - "X vs Y", "relationship between X and Y", "scatter" -> scatter (x_column and y_column both numerical)
 - "percentage", "share", "proportion", "breakdown of X" -> pie (x_column categorical, y_column numerical)
 - "correlation", "how are X, Y, Z related", "correlation matrix/heatmap", "relationships between all the numbers" -> heatmap (no x_column/y_column needed)
+- When the user's chart intent is clear but the data-driven type is not, omit chart_type so the application can infer it deterministically.
+- For a categorical column by itself, use a bar chart of record counts; do not pair it with an unrelated numeric column.
 
 Examples:
 "what does that data represent" -> dataset_overview

@@ -12,6 +12,7 @@ calls happen here. It only formats data that was already computed
 elsewhere in the pipeline.
 """
 
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -90,7 +91,133 @@ def _extract_qa_pairs(messages: list) -> list:
 
 def _collect_chart_paths(messages: list) -> list:
     """Pull out every chart image path generated during the conversation."""
-    return [msg["image"] for msg in messages if msg.get("image")]
+    return list(dict.fromkeys(msg["image"] for msg in messages if msg.get("image")))
+
+
+def _quality_findings(quality) -> list[str]:
+    if quality is None:
+        return []
+    if hasattr(quality, "to_dict"):
+        quality = quality.to_dict()
+    elif hasattr(quality, "findings"):
+        quality = {"findings": [vars(item) for item in quality.findings]}
+    findings = quality.get("findings", []) if isinstance(quality, dict) else []
+    lines = []
+    for item in findings:
+        if not isinstance(item, dict):
+            continue
+        explanation = str(item.get("explanation", item))
+        recommendation = item.get("recommendation")
+        lines.append(f"{explanation} Recommendation: {recommendation}" if recommendation else explanation)
+    return lines
+
+
+def _analysis_record_lines(record: dict) -> list[str]:
+    lines = []
+    question = record.get("question")
+    if question:
+        lines.append(f"Question: {question}")
+    scope = record.get("result") or {}
+    if isinstance(scope, dict):
+        spec = scope.get("spec") if isinstance(scope.get("spec"), dict) else {}
+        columns = list(scope.get("columns") or spec.get("group_by", []))
+        columns.extend(metric.get("column") for metric in spec.get("aggregations", [])
+                       if metric.get("column") and metric.get("column") not in columns)
+        columns.extend(spec.get("select", []))
+        date_group = spec.get("date_group") or {}
+        if date_group.get("column"):
+            columns.append(date_group["column"])
+        if columns:
+            lines.append("Columns: " + ", ".join(map(str, columns)))
+        filters = scope.get("filters") or spec.get("filters")
+        if filters:
+            lines.append("Filters: " + str(filters))
+        method = scope.get("aggregation") or "; ".join(
+            f"{metric.get('op')}({metric.get('column') or 'rows'})"
+            for metric in spec.get("aggregations", [])
+        )
+        if method:
+            lines.append("Method: " + str(method))
+        if scope.get("missing_handling"):
+            lines.append("Missing-value handling: " + str(scope["missing_handling"]))
+        for key in ("assumptions", "limitations"):
+            if scope.get(key):
+                lines.append(key.capitalize() + ": " + "; ".join(map(str, scope[key])))
+    if record.get("answer"):
+        lines.append("Verified answer: " + str(record["answer"]))
+    table = record.get("table")
+    if isinstance(table, dict):
+        for row in table.get("rows", [])[:100]:
+            if isinstance(row, dict):
+                lines.append("Evidence: " + "; ".join(f"{key}: {value}" for key, value in row.items()))
+        if table.get("truncated"):
+            lines.append(f"Evidence table limited to 100 of {table.get('total_rows', 0)} rows.")
+    if record.get("rows_at_execution") is not None:
+        lines.append(f"Rows at execution: {record['rows_at_execution']:,}.")
+    for key, label in (("rows_input", "Input rows"), ("rows_after_filters", "Rows after filters"),
+                       ("rows_analyzed", "Rows analyzed"), ("rows_excluded", "Rows excluded")):
+        if isinstance(scope, dict) and scope.get(key) is not None:
+            lines.append(f"{label}: {scope[key]:,}.")
+    if isinstance(scope, dict) and scope.get("matched_rows") is not None:
+        lines.append(f"Rows matching filters: {scope['matched_rows']:,}.")
+    if record.get("preparation_steps"):
+        lines.append(f"Preparation steps completed before this analysis: {record['preparation_steps']}.")
+    return lines
+
+
+def _report_sections(dataset_name, profile, analysis, messages, analytical_results, quality, preparation_history):
+    """Build shared PDF/DOCX section content from the same verified inputs."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    sections = [
+        ("Executive Summary", [
+            f"Dataset {dataset_name} contains {profile['rows']:,} rows and {profile['columns']:,} columns.",
+            *[str(item.get("answer", "")) for item in analytical_results[-3:] if item.get("answer")],
+        ]),
+        ("Dataset Overview", [
+            f"Rows: {profile['rows']}   Columns: {profile['columns']}   Duplicate rows: {profile['duplicate_rows']}",
+            f"Generated: {now}",
+        ]),
+        ("Data Quality", _quality_findings(quality)),
+        ("Column Details", [line for col_name, result in analysis.items()
+                             for line in _format_column_stats(col_name, result)]),
+        ("Preparation History", [
+            f"{item.get('operation', 'operation')}: {item.get('summary', '')} "
+            f"({item.get('before_rows', '?')} to {item.get('after_rows', '?')} rows)"
+            for item in preparation_history
+        ]),
+        ("Verified Analytical Results", [line for record in analytical_results
+                                           for line in _analysis_record_lines(record)]),
+    ]
+    ingestion = profile.get("ingestion_quality") or {}
+    ingestion_lines = []
+    if ingestion:
+        ingestion_lines.append(
+            f"Source rows: {ingestion.get('original_row_count', 'N/A')}; "
+            f"valid analysis rows: {ingestion.get('valid_data_rows', profile['rows'])}; "
+            f"empty rows excluded: {ingestion.get('completely_empty_rows', 0)}; "
+            f"repeated headers excluded: {ingestion.get('repeated_header_rows', 0)}."
+        )
+        for column in ingestion.get("columns", []):
+            if any(column.get(key, 0) for key in ("missing_values", "invalid_numeric_values", "invalid_date_values")):
+                ingestion_lines.append(
+                    f"{column.get('column')}: missing={column.get('missing_values', 0)}, "
+                    f"invalid numeric={column.get('invalid_numeric_values', 0)}, "
+                    f"invalid dates={column.get('invalid_date_values', 0)}."
+                )
+    if ingestion_lines:
+        for index, (heading, lines) in enumerate(sections):
+            if heading == "Data Quality":
+                sections[index] = (heading, [*ingestion_lines, *lines])
+                break
+    qa = [line for question, answer in _extract_qa_pairs(messages)
+          for line in (f"Q: {question}", f"A: {answer}")]
+    sections.append(("Questions & Answers", qa))
+    return [(title, lines) for title, lines in sections if lines]
+
+
+def _output_path(dataset_name: str, extension: str) -> Path:
+    safe_name = "".join(c if c.isalnum() else "_" for c in dataset_name).strip("_") or "dataset"
+    return REPORTS_DIR / f"report_{safe_name}_{uuid.uuid4().hex[:8]}.{extension}"
 
 
 def generate_pdf_report(
@@ -98,6 +225,9 @@ def generate_pdf_report(
     profile: dict,
     analysis: dict,
     messages: list,
+    analytical_results: list | None = None,
+    quality=None,
+    preparation_history: list | None = None,
 ) -> str:
     """
     Build a PDF report and return the path to the saved file.
@@ -111,24 +241,16 @@ def generate_pdf_report(
     pdf.set_font("Helvetica", "B", 18)
     pdf.cell(0, 12, "Data Analysis Report", new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", "", 11)
-    pdf.cell(0, 8, _helvetica_text(f"Dataset: {dataset_name}"), new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 8, f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}", new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(4)
-
-    pdf.set_font("Helvetica", "B", 14)
-    pdf.cell(0, 10, "Dataset Overview", new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font("Helvetica", "", 11)
-    pdf.cell(0, 7, f"Rows: {profile['rows']}   Columns: {profile['columns']}   Duplicate rows: {profile['duplicate_rows']}", new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(4)
-
-    pdf.set_font("Helvetica", "B", 14)
-    pdf.cell(0, 10, "Column Details", new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font("Helvetica", "", 10)
-    for col_name, result in analysis.items():
-        for line in _format_column_stats(col_name, result):
-            pdf.multi_cell(0, 6, _helvetica_text(line), new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(1)
-    pdf.ln(4)
+    pdf.multi_cell(0, 8, _helvetica_text(f"Dataset: {dataset_name}"), new_x="LMARGIN", new_y="NEXT")
+    sections = _report_sections(dataset_name, profile, analysis, messages,
+                                analytical_results or [], quality, preparation_history or [])
+    for heading, lines in sections:
+        pdf.ln(2)
+        pdf.set_font("Helvetica", "B", 14)
+        pdf.multi_cell(0, 9, _helvetica_text(heading), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 10)
+        for line in lines:
+            pdf.multi_cell(0, 6, _helvetica_text(str(line)), new_x="LMARGIN", new_y="NEXT")
 
     chart_paths = _collect_chart_paths(messages)
     if chart_paths:
@@ -151,9 +273,12 @@ def generate_pdf_report(
             pdf.multi_cell(0, 6, _helvetica_text(f"A: {answer}"), new_x="LMARGIN", new_y="NEXT")
             pdf.ln(2)
 
-    safe_name = "".join(c if c.isalnum() else "_" for c in dataset_name)
-    output_path = REPORTS_DIR / f"report_{safe_name}.pdf"
-    pdf.output(str(output_path))
+    output_path = _output_path(dataset_name, "pdf")
+    try:
+        pdf.output(str(output_path))
+    except Exception:
+        output_path.unlink(missing_ok=True)
+        raise
 
     return str(output_path)
 
@@ -163,6 +288,9 @@ def generate_docx_report(
     profile: dict,
     analysis: dict,
     messages: list,
+    analytical_results: list | None = None,
+    quality=None,
+    preparation_history: list | None = None,
 ) -> str:
     """
     Build a Word (.docx) report and return the path to the saved file.
@@ -173,20 +301,12 @@ def generate_docx_report(
 
     doc.add_heading("Data Analysis Report", level=1)
     doc.add_paragraph(f"Dataset: {dataset_name}")
-    doc.add_paragraph(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-
-    doc.add_heading("Dataset Overview", level=2)
-    doc.add_paragraph(
-        f"Rows: {profile['rows']}   Columns: {profile['columns']}   "
-        f"Duplicate rows: {profile['duplicate_rows']}"
-    )
-
-    doc.add_heading("Column Details", level=2)
-    for col_name, result in analysis.items():
-        lines = _format_column_stats(col_name, result)
-        doc.add_paragraph(lines[0], style="Heading 3")
-        for line in lines[1:]:
-            doc.add_paragraph(line.strip())
+    sections = _report_sections(dataset_name, profile, analysis, messages,
+                                analytical_results or [], quality, preparation_history or [])
+    for heading, lines in sections:
+        doc.add_heading(heading, level=2)
+        for line in lines:
+            doc.add_paragraph(str(line))
 
     chart_paths = _collect_chart_paths(messages)
     if chart_paths:
@@ -195,16 +315,11 @@ def generate_docx_report(
             if Path(chart_path).exists():
                 doc.add_picture(chart_path, width=Inches(6))
 
-    qa_pairs = _extract_qa_pairs(messages)
-    if qa_pairs:
-        doc.add_heading("Questions & Answers", level=2)
-        for question, answer in qa_pairs:
-            q_para = doc.add_paragraph()
-            q_para.add_run(f"Q: {question}").bold = True
-            doc.add_paragraph(f"A: {answer}")
-
-    safe_name = "".join(c if c.isalnum() else "_" for c in dataset_name)
-    output_path = REPORTS_DIR / f"report_{safe_name}.docx"
-    doc.save(str(output_path))
+    output_path = _output_path(dataset_name, "docx")
+    try:
+        doc.save(str(output_path))
+    except Exception:
+        output_path.unlink(missing_ok=True)
+        raise
 
     return str(output_path)

@@ -91,6 +91,65 @@ def find_column(df: pd.DataFrame, requested):
     return None
 
 
+def select_chart_type(df: pd.DataFrame, question: str = "", x_column=None, y_column=None,
+                      requested_type: str | None = None) -> str:
+    """Choose a safe chart type from explicit intent and resolved column kinds."""
+    valid_types = {"bar", "line", "histogram", "scatter", "pie", "heatmap"}
+    if isinstance(requested_type, str) and requested_type in valid_types:
+        x = find_column(df, x_column)
+        y = find_column(df, y_column)
+        if requested_type == "bar" and x is not None and y is not None and all(
+            _chart_column_kind(df, col) == "numerical" for col in (x, y)
+        ):
+            return "scatter"
+        return requested_type
+
+    text = str(question).casefold()
+    if any(word in text for word in ("heatmap", "correlation matrix", "all numeric", "all the numbers")):
+        return "heatmap"
+
+    x = find_column(df, x_column)
+    y = find_column(df, y_column)
+    x_kind = _chart_column_kind(df, x) if x is not None else None
+    y_kind = _chart_column_kind(df, y) if y is not None else None
+    numeric_count = len(_get_numeric_columns(df))
+
+    if any(word in text for word in ("relationship", "correlat", " versus ", " vs ")) and numeric_count >= 2:
+        return "scatter" if x is not None and y is not None else "heatmap"
+    if (any(word in text for word in ("share", "proportion", "percentage", "percent of"))
+            and (x_kind == "categorical"
+                 or (x is None and any(_chart_column_kind(df, col) == "categorical" for col in df.columns)))):
+        return "pie"
+    if any(word in text for word in ("trend", "over time", "by date", "monthly", "daily", "weekly", "yearly")):
+        return "line"
+    if any(word in text for word in ("distribution", "spread", "frequency")):
+        if x_kind == "categorical":
+            return "bar"
+        if x is not None or numeric_count:
+            return "histogram"
+    if x_kind == "datetime":
+        return "line"
+    if x_kind == "categorical" and y_kind == "numerical":
+        return "bar"
+    if x_kind == "numerical" and y_kind == "numerical":
+        return "scatter"
+    if x_kind == "numerical" or (x is None and numeric_count):
+        return "histogram"
+    return "bar"
+
+
+def _chart_column_kind(df: pd.DataFrame, column) -> str:
+    from tools.dataset_loader import detect_column_type
+    return detect_column_type(df[column])
+
+
+def _number_format(values: pd.Series) -> str:
+    numeric = pd.to_numeric(values, errors="coerce").dropna().to_numpy(dtype=float)
+    if numeric.size and np.allclose(numeric, np.round(numeric), rtol=0, atol=1e-9):
+        return "{x:,.0f}"
+    return "{x:,.2f}"
+
+
 def _resolve_column(df: pd.DataFrame, requested, kind: str):
     if requested is None:
         return _pick_default_column(df, kind)
@@ -265,21 +324,29 @@ def create_chart(
         resolved_y = None
     else:
         resolved_x = _resolve_column(df, x_column, x_kind)
-        resolved_y = _resolve_column(df, y_column, "numerical")
+        if (chart_type == "bar" and x_column is not None and y_column is None
+                and resolved_x is not None and _chart_column_kind(df, resolved_x) == "categorical"):
+            resolved_y = None
+        else:
+            resolved_y = _resolve_column(df, y_column, "numerical")
 
     if resolved_x is None:
         raise ValueError("Could not find any usable column for the x-axis.")
 
+    count_mode = (
+        chart_type == "bar" and x_column is not None and y_column is None
+        and _chart_column_kind(df, resolved_x) == "categorical"
+    )
     # Validate before allocating a figure. Plot only rows with usable paired data.
     df = df.copy()
-    numeric_columns = [resolved_x] if chart_type == "histogram" else [resolved_y]
+    numeric_columns = [] if count_mode else ([resolved_x] if chart_type == "histogram" else [resolved_y])
     if chart_type == "scatter":
         if resolved_x == resolved_y:
             raise ValueError("Scatter charts require two distinct numeric columns.")
         numeric_columns.append(resolved_x)
     for column in numeric_columns:
         df[column] = _validated_numeric(df, column)
-    required = [resolved_x] if chart_type == "histogram" else [resolved_x, resolved_y]
+    required = [resolved_x] if chart_type == "histogram" or count_mode else [resolved_x, resolved_y]
     df = df.dropna(subset=required)
     if df.empty:
         raise ValueError("No rows have usable values for the selected columns. Choose columns with overlapping data.")
@@ -290,10 +357,17 @@ def create_chart(
     _apply_base_style(fig, ax)
 
     if chart_type == "bar":
-        if resolved_y is None:
+        if resolved_y is None and not count_mode:
             raise ValueError("Could not find a numerical column to plot for a bar chart.")
-        y_values = _coerce_numeric(df[resolved_y])
-        grouped = y_values.groupby(df[resolved_x]).sum().sort_values(ascending=False)
+        if count_mode:
+            grouped = df[resolved_x].value_counts(dropna=True).sort_values(ascending=False)
+            axis_label = "Records"
+            value_format = "{x:,.0f}"
+        else:
+            y_values = _coerce_numeric(df[resolved_y])
+            grouped = y_values.groupby(df[resolved_x]).sum().sort_values(ascending=False)
+            axis_label = resolved_y
+            value_format = _number_format(grouped)
         grouped = _limit_categories(grouped, MAX_BAR_CATEGORIES)
 
         horizontal = len(grouped) > 7 or any(len(str(label)) > 14 for label in grouped.index)
@@ -303,18 +377,20 @@ def create_chart(
             ax.grid(False, axis="y")
             ax.grid(axis="x", color=GRID_COLOR, linewidth=0.7)
             ax.set_ylabel(resolved_x)
-            ax.set_xlabel(resolved_y)
-            ax.xaxis.set_major_formatter(mticker.StrMethodFormatter("{x:,.0f}"))
-            ax.bar_label(bars, labels=[f"{v:,.1f}" if v % 1 else f"{v:,.0f}" for v in grouped.values],
+            ax.set_xlabel(axis_label)
+            ax.xaxis.set_major_formatter(mticker.StrMethodFormatter(value_format))
+            ax.bar_label(bars, labels=[f"{v:,.2f}" if value_format.endswith(".2f}") else f"{v:,.0f}"
+                                       for v in grouped.values],
                          padding=4, fontsize=9, color=TEXT_COLOR)
             ax.margins(x=0.16)
         else:
             bars = ax.bar(grouped.index.astype(str), grouped.values, color=PRIMARY_COLOR, width=0.65)
-            ax.bar_label(bars, labels=[f"{v:,.1f}" if v % 1 else f"{v:,.0f}" for v in grouped.values],
+            ax.bar_label(bars, labels=[f"{v:,.2f}" if value_format.endswith(".2f}") else f"{v:,.0f}"
+                                       for v in grouped.values],
                          padding=4, fontsize=9, color=TEXT_COLOR)
             ax.set_xlabel(resolved_x)
-            ax.set_ylabel(resolved_y)
-            ax.yaxis.set_major_formatter(mticker.StrMethodFormatter("{x:,.0f}"))
+            ax.set_ylabel(axis_label)
+            ax.yaxis.set_major_formatter(mticker.StrMethodFormatter(value_format))
             ax.margins(y=0.15)
 
     elif chart_type == "line":
@@ -333,7 +409,8 @@ def create_chart(
                 markersize=4, linewidth=2.2, color=PRIMARY_COLOR)
         ax.set_xlabel(resolved_x)
         ax.set_ylabel(resolved_y)
-        ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+        y_format = _number_format(plot_df[resolved_y])
+        ax.yaxis.set_major_formatter(mticker.StrMethodFormatter(y_format))
         if parsed_x.notna().mean() > 0.9:
             locator = mdates.AutoDateLocator(minticks=3, maxticks=7)
             ax.xaxis.set_major_locator(locator)
@@ -345,6 +422,7 @@ def create_chart(
         ax.hist(values, bins=min(20, max(5, len(values) // 5 or 5)), color=PRIMARY_COLOR, edgecolor=BG_COLOR, linewidth=1)
         ax.set_xlabel(target_col)
         ax.set_ylabel("Frequency")
+        ax.xaxis.set_major_formatter(mticker.StrMethodFormatter(_number_format(values)))
         ax.yaxis.set_major_locator(mticker.MaxNLocator(integer=True))
         resolved_x = target_col
         resolved_y = None
@@ -361,8 +439,8 @@ def create_chart(
                    alpha=0.35 if len(plot_df) > 200 else 0.75, s=18, edgecolors="none")
         ax.set_xlabel(resolved_x)
         ax.set_ylabel(resolved_y)
-        ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
-        ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+        ax.xaxis.set_major_formatter(mticker.StrMethodFormatter(_number_format(plot_df[resolved_x])))
+        ax.yaxis.set_major_formatter(mticker.StrMethodFormatter(_number_format(plot_df[resolved_y])))
 
     elif chart_type == "pie":
         if resolved_y is None:
@@ -371,25 +449,33 @@ def create_chart(
         grouped = y_values.groupby(df[resolved_x]).sum().sort_values(ascending=False)
         grouped = _limit_categories(grouped, MAX_PIE_CATEGORIES)
         colors = [COLOR_PALETTE[i % len(COLOR_PALETTE)] for i in range(len(grouped))]
-        _, _, autotexts = ax.pie(
-            grouped.values, labels=grouped.index.astype(str), autopct="%1.1f%%",
+        wedges, _, autotexts = ax.pie(
+            grouped.values, labels=None, autopct="%1.1f%%",
             colors=colors, startangle=90, wedgeprops={"edgecolor": BG_COLOR, "linewidth": 1.5},
             textprops={"color": TEXT_COLOR, "fontsize": 10},
         )
+        ax.legend(wedges, grouped.index.astype(str), title=resolved_x, loc="center left",
+                  bbox_to_anchor=(1.0, 0.5), frameon=False, fontsize=9, title_fontsize=10)
         for autotext in autotexts:
             autotext.set_color("white")
             autotext.set_fontweight("bold")
         ax.set_facecolor(BG_COLOR)
+        ax.set_aspect("equal")
 
     if chart_type != "pie":
         ax.set_title(
-            title or (f"{resolved_y} by {resolved_x}" if resolved_y and chart_type != "histogram" else f"Distribution of {resolved_x}"),
+            title or (f"Record count by {resolved_x}" if count_mode else
+                      f"{resolved_y} by {resolved_x}" if resolved_y and chart_type != "histogram" else
+                      f"Distribution of {resolved_x}"),
             fontsize=15, fontweight="bold", color=TEXT_COLOR, pad=16,
         )
     else:
         ax.set_title(title or f"{resolved_y} share by {resolved_x}", fontsize=15, fontweight="bold", color=TEXT_COLOR, pad=16)
 
-    fig.tight_layout()
+    if chart_type == "pie":
+        fig.tight_layout(rect=(0, 0, 0.72, 1))
+    else:
+        fig.tight_layout()
 
     unique_suffix = uuid.uuid4().hex[:8]
     output_name = filename or f"{chart_type}_{resolved_x}" + (

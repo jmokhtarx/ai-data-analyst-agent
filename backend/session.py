@@ -28,6 +28,9 @@ def new_chat() -> dict:
         "preparation_undo_states": [],
         "last_query": None,
         "last_insight": None,
+        "last_result_table": None,
+        "last_analysis_context": None,
+        "analysis_history": [],
         "overview_pending": False,
     }
 

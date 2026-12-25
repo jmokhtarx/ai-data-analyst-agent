@@ -9,8 +9,10 @@ renders whatever they return.
 
 import calendar
 import logging
+import math
 import re
 import tempfile
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
 import pandas as pd
@@ -32,12 +34,11 @@ from tools.analyst_insights import (
 )
 from tools.analytical_contracts import ColumnProfile, OverviewEvidence
 from tools.analytical_validation import ContractError
-from tools.chart_tools import create_chart, find_column
+from tools.chart_tools import create_chart, select_chart_type
 from tools.data_profiling import profile_dataframe
 from tools.data_quality import assess_data_quality
 from tools.dataset_loader import (
     DatasetLoadError,
-    detect_column_type,
     load_dataset_with_quality,
     validate_dataset_upload_size,
 )
@@ -234,6 +235,9 @@ def load_dataset_into_chat(chat: dict, file_name: str, file_bytes: bytes):
         analysis=analysis,
         last_query=None,
         last_insight=None,
+        last_result_table=None,
+        last_analysis_context=None,
+        analysis_history=[],
         preparation_history=[],
         preparation_history_truncated=False,
         preparation_undo_states=[],
@@ -378,25 +382,26 @@ def answer_question(chat: dict, question: str) -> dict:
         {"role": "assistant", "content": str, "image": str | None}
     """
     try:
-        reply_text, image_path = _run_question(chat, question)
+        reply_text, image_path, table = _run_question(chat, question)
     except LLMError:
-        reply_text, image_path = BUSY_MESSAGE, None
+        reply_text, image_path, table = BUSY_MESSAGE, None, None
     except PlannerResponseError:
-        reply_text, image_path = PLANNER_ERROR_MESSAGE, None
+        reply_text, image_path, table = PLANNER_ERROR_MESSAGE, None, None
     except ContractError:
         logger.error("Runtime analytical contract validation failed")
-        reply_text, image_path = CONTRACT_ERROR_MESSAGE, None
+        reply_text, image_path, table = CONTRACT_ERROR_MESSAGE, None, None
     except ValueError:
         logger.error("Analytical execution rejected invalid input")
-        reply_text, image_path = ANALYSIS_ERROR_MESSAGE, None
+        reply_text, image_path, table = ANALYSIS_ERROR_MESSAGE, None, None
     except Exception as exc:  # noqa: BLE001 - classify unexpected failures at the public answer boundary
         logger.error("Unexpected runtime failure (%s)", type(exc).__name__)
-        reply_text, image_path = UNEXPECTED_ERROR_MESSAGE, None
+        reply_text, image_path, table = UNEXPECTED_ERROR_MESSAGE, None, None
 
     reply = {
         "role": "assistant",
         "content": reply_text,
         "image": image_path,
+        "table": table,
     }
     chat["messages"].append(reply)
     return reply
@@ -415,6 +420,8 @@ def _run_question(chat: dict, question: str):
             "spec": chat["last_query"]["spec"],
             "output_columns": list(chat["last_query"]["rows"][0]) if chat["last_query"]["rows"] else [],
         }
+    if chat.get("last_analysis_context"):
+        profile["previous_analysis"] = chat["last_analysis_context"]
     # Explicit analytical questions must reach their text-producing tools even
     # if a general planner would choose an overview or a chart instead.
     decision = advanced_analysis_action(question, profile)
@@ -445,6 +452,7 @@ def _run_question(chat: dict, question: str):
                 raise ContractError("Runtime planner decision does not satisfy the analytical contract.") from exc
 
     image_path = None
+    result = None
     analysis_df = chat["df"]
     date_scope = None
     if tool == "analyze_relationships" or (
@@ -452,15 +460,15 @@ def _run_question(chat: dict, question: str):
     ):
         filters, date_scope, clarification = _date_filter_from_question(question, chat["profile"])
         if clarification:
-            return clarification, None
+            return clarification, None, None
         if filters:
             try:
                 analysis_df = filter_dataframe(analysis_df, filters)
             except ValueError:
                 return ("I couldn't safely apply that date filter. Please check the date values and specify "
-                        "one date column with an absolute date range."), None
+                        "one date column with an absolute date range."), None, None
             if analysis_df.empty:
-                return f"No records matched {date_scope}.", None
+                return f"No records matched {date_scope}.", None, None
 
     if tool == "advanced_analysis":
         plan = validate_analysis_plan(arguments, chat["df"])
@@ -533,11 +541,14 @@ def _run_question(chat: dict, question: str):
             chart_data = chat["df"]
             arguments = dict(arguments)
             if arguments.pop("use_last_query", False):
-                result = chat.get("last_query")
-                if not result or not result["rows"]:
+                previous_rows = chat.get("last_result_table")
+                if not previous_rows:
+                    previous_query = chat.get("last_query")
+                    previous_rows = previous_query.get("rows") if previous_query else None
+                if not previous_rows:
                     raise ValueError("There is no previous calculated result to chart.")
-                chart_data = pd.DataFrame(result["rows"])
-            _apply_chart_guardrail(chart_data, arguments)
+                chart_data = pd.DataFrame(previous_rows)
+            _apply_chart_guardrail(chart_data, arguments, question)
             chart_info = create_chart(chart_data, **arguments)
             image_path = chart_info["path"]
             reply_text = _describe_chart(chart_info)
@@ -559,22 +570,98 @@ def _run_question(chat: dict, question: str):
 
     if date_scope:
         reply_text = f"For {date_scope}: {reply_text}"
-    return reply_text, image_path
+    table = _presentation_table(tool, result)
+    if result is not None and tool in {
+        "advanced_analysis", "query_dataset", "analyze_relationships", "analyze_drivers",
+        "dataset_insights", "profile_dataset", "dataset_overview",
+    }:
+        _record_analysis(chat, question, tool, result, reply_text, table)
+    return reply_text, image_path, table
 
 
-def _apply_chart_guardrail(df, arguments: dict):
-    """
-    If the planner picked "bar" but both resolved columns are numerical,
-    a bar chart doesn't make sense - override to scatter.
-    """
-    requested_type = arguments.get("chart_type", "bar")
-    x_col = find_column(df, arguments.get("x_column"))
-    y_col = find_column(df, arguments.get("y_column"))
-    if requested_type == "bar" and x_col and y_col and (
-        detect_column_type(df[x_col]) == "numerical"
-        and detect_column_type(df[y_col]) == "numerical"
-    ):
-        arguments["chart_type"] = "scatter"
+def _json_safe(value):
+    """Convert computed results to bounded JSON-compatible Python values."""
+    if is_dataclass(value) and not isinstance(value, type):
+        value = asdict(value)
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value[:100]]
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if hasattr(value, "tolist"):
+        return _json_safe(value.tolist())
+    if hasattr(value, "item"):
+        return _json_safe(value.item())
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return str(value)
+
+
+def _presentation_table(tool: str, result) -> dict | None:
+    """Return a small UI table derived from the result that was actually computed."""
+    rows = None
+    if tool == "query_dataset" and isinstance(result, dict):
+        rows = result.get("rows")
+    elif tool == "advanced_analysis" and hasattr(result, "details"):
+        details = result.details
+        rows = details.get("rows") or details.get("pairs") or details.get("findings")
+        if rows is None and "columns" in details:
+            column_values = details["columns"]
+            if isinstance(column_values, dict):
+                rows = [{"column": name, **values} for name, values in column_values.items()]
+            elif isinstance(column_values, list):
+                rows = column_values
+    elif isinstance(result, dict):
+        if isinstance(result.get("product_revenue"), dict):
+            rows = result["product_revenue"].get("products")
+        elif isinstance(result.get("price_analysis"), dict):
+            rows = result["price_analysis"].get("groups")
+        elif isinstance(result.get("findings"), list):
+            rows = result["findings"]
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+        return None
+    return {"rows": _json_safe(rows[:100]), "total_rows": len(rows), "truncated": len(rows) > 100}
+
+
+def _record_analysis(chat: dict, question: str, tool: str, result, answer: str, table: dict | None):
+    history = chat.setdefault("analysis_history", [])
+    safe_result = _json_safe(result)
+    entry = {
+        "question": question,
+        "tool": tool,
+        "answer": answer,
+        "result": safe_result,
+        "table": table,
+        "dataset_name": chat.get("dataset_name"),
+        "rows_at_execution": len(chat.get("df")) if chat.get("df") is not None else None,
+        "preparation_steps": len(chat.get("preparation_history", [])),
+    }
+    history.append(entry)
+    del history[:-20]
+    chat["last_result_table"] = table["rows"] if table else None
+    chat["last_analysis_context"] = {
+        "question": question,
+        "tool": tool,
+        "answer": answer[:2000],
+        "columns": (list(result.columns) if hasattr(result, "columns") else
+                    list(result.get("spec", {}).get("group_by", [])) if isinstance(result, dict) else []),
+        "table_preview": table["rows"][:5] if table else [],
+        "preparation_steps": entry["preparation_steps"],
+    }
+
+
+def _apply_chart_guardrail(df, arguments: dict, question: str = ""):
+    """Preserve explicit types and deterministically infer safe automatic choices."""
+    arguments["chart_type"] = select_chart_type(
+        df,
+        question=question,
+        x_column=arguments.get("x_column"),
+        y_column=arguments.get("y_column"),
+        requested_type=arguments.get("chart_type"),
+    )
 
 
 def _describe_chart(chart_info: dict) -> str:

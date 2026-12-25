@@ -15,6 +15,7 @@ the CSS below only adds what the theme config can't express.
 import html
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 
 from backend import session
@@ -312,6 +313,17 @@ def render_message(message: dict):
         st.markdown(message["content"].replace("$", "\\$"))
         if message.get("image"):
             st.image(message["image"])
+        if message.get("table"):
+            render_result_table(message["table"])
+
+
+def render_result_table(table: dict):
+    """Render bounded, already-calculated result rows in the existing chat UI."""
+    rows = table.get("rows") or []
+    if rows:
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    if table.get("truncated"):
+        st.caption(f"Showing 100 of {table.get('total_rows', len(rows)):,} result rows.")
 
 
 def render_dataset_card(name: str, profile: dict):
@@ -637,14 +649,17 @@ with st.sidebar:
             label_visibility="collapsed", key="report_format", width="stretch",
         )
         if st.button("Generate report", icon=":material/description:", width="stretch"):
-            with st.spinner("Building report..."):
-                fmt = "pdf" if report_format == "PDF" else "docx"
-                report_path, mime = build_report(active_chat, fmt)
-
-            with open(report_path, "rb") as f:
+            try:
+                with st.spinner("Building report..."):
+                    fmt = "pdf" if report_format == "PDF" else "docx"
+                    report_path, mime = build_report(active_chat, fmt)
+                    report_data = Path(report_path).read_bytes()
+            except Exception:  # noqa: BLE001 - keep export failures inside the product UI
+                st.error("The report could not be generated. Please retry or choose the other format.")
+            else:
                 st.download_button(
                     "Download report",
-                    data=f.read(),
+                    data=report_data,
                     file_name=Path(report_path).name,
                     mime=mime,
                     icon=":material/download:",
@@ -702,3 +717,5 @@ else:
             st.markdown(reply["content"].replace("$", "\\$"))
             if reply["image"]:
                 st.image(reply["image"])
+            if reply.get("table"):
+                render_result_table(reply["table"])

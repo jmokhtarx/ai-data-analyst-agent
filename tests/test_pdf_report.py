@@ -132,3 +132,53 @@ def test_report_handles_missing_and_empty_evidence_without_inventing_values(repo
         assert "Range: N/A to N/A (N/A days)" in text
         assert "Questions & Answers" not in text
         assert "What is missing?" not in text
+
+
+def test_pdf_and_docx_include_the_same_structured_evidence_quality_and_preparation(report_data):
+    profile, analysis = report_data
+    profile["ingestion_quality"] = {
+        "original_row_count": 5, "valid_data_rows": 3,
+        "completely_empty_rows": 1, "repeated_header_rows": 1,
+        "columns": [{"column": "amount", "missing_values": 1,
+                     "invalid_numeric_values": 1, "invalid_date_values": 0}],
+    }
+    quality = {"findings": [{"explanation": "Amount contains one invalid source value.",
+                             "recommendation": "Inspect the source cell before replacing it."}]}
+    history = [{"operation": "drop_missing_rows", "summary": "Removed one incomplete record.",
+                "before_rows": 3, "after_rows": 2}]
+    results = [{
+        "question": "Compare total amount by region.",
+        "tool": "query_dataset",
+        "answer": "West has 1,250 and East has 750.",
+        "result": {"matched_rows": 3, "rows_input": 5, "rows_after_filters": 3,
+                   "rows_analyzed": 3, "rows_excluded": 2,
+                   "spec": {"group_by": ["Region"],
+                            "aggregations": [{"op": "sum", "column": "Line Revenue", "alias": "Revenue USD"}]}},
+        "table": {"rows": [{"Region": "West", "Revenue USD": 1250},
+                            {"Region": "East", "Revenue USD": 750}],
+                  "total_rows": 2, "truncated": False},
+        "rows_at_execution": 3, "preparation_steps": 1,
+    }]
+    pdf_path = report_generator.generate_pdf_report("evidence.csv", profile, analysis, [], results, quality, history)
+    docx_path = report_generator.generate_docx_report("evidence.csv", profile, analysis, [], results, quality, history)
+    with fitz.open(pdf_path) as pdf:
+        pdf_text = "\n".join(page.get_text() for page in pdf)
+    docx_text = "\n".join(paragraph.text for paragraph in Document(docx_path).paragraphs)
+    required = ("Executive Summary", "Data Quality", "invalid numeric=1",
+                "Inspect the source cell before replacing it.", "Preparation History",
+                "Verified Analytical Results", "Columns: Region, Line Revenue", "Method: sum(Line Revenue)",
+                "West", "1,250", "East", "750", "Rows matching filters: 3", "Rows analyzed: 3",
+                "Rows excluded: 2")
+    for text in required:
+        assert text in pdf_text
+        assert text in docx_text
+
+
+def test_report_generators_use_unique_paths_without_overwriting(report_data):
+    profile, analysis = report_data
+    first = Path(report_generator.generate_pdf_report("same.csv", profile, analysis, []))
+    first_bytes = first.read_bytes()
+    second = Path(report_generator.generate_pdf_report("same.csv", profile, analysis, []))
+    assert first != second
+    assert first.read_bytes() == first_bytes
+    assert second.stat().st_size > 0
