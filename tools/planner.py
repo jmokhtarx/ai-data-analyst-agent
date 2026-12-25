@@ -17,7 +17,11 @@ context across a longer conversation.
 import json
 import re
 
-from tools.analyst_insights import analytical_intent
+from tools.analyst_insights import (
+    analytical_intent,
+    columns_in_question,
+    is_price_anomaly_question,
+)
 from tools.llm_client import ask_llm
 
 # Standing instructions for every user-facing answer (explanations,
@@ -49,7 +53,7 @@ Formatting (the text is shown in a chat window and copied into PDF/Word reports 
 _CHAR_REPLACEMENTS = {
     "‐": "-", "‑": "-", "‒": "-", "–": "-",
     "‘": "'", "’": "'", "“": '"', "”": '"',
-    "…": "...", " ": " ", " ": " ", " ": " ", "​": "",
+    "…": "...", " ": " ", " ": " ", " ": " ", "\u200b": "",
     "•": "-",
 }
 
@@ -124,6 +128,25 @@ You have access to these tools:
 7. dataset_overview
    - Describe the dataset, its columns, dimensions and notable observed characteristics.
    - Arguments: none. No requested measure or aggregation is necessary.
+
+8. advanced_analysis
+   - Use for explicit distribution, missing-pattern, outlier, numeric relationship/covariance,
+     group comparison, trend, time-series, segmentation or ranking analysis.
+   - Arguments are a validated structured plan. Supported shapes:
+     {"operation":"distribution","columns":["Revenue"]}
+     {"operation":"missing_patterns"}
+     {"operation":"outliers","columns":["Revenue"]}
+     {"operation":"relationship","columns":["Revenue","Quantity"]}
+     {"operation":"comparison","group_by":["Region"],"metrics":[{"column":"Revenue","aggregation":"mean"}]}
+     {"operation":"segmentation","group_by":["Region"],"metrics":[{"column":"Revenue","aggregation":"sum"}]}
+     {"operation":"ranking","group_by":["Product"],"metrics":[{"column":"Revenue","aggregation":"sum"}],"top_n":5,"direction":"desc"}
+     {"operation":"trend","date_column":"Date","frequency":"month","metrics":[{"column":"Revenue","aggregation":"sum"}]}
+     {"operation":"time_series","date_column":"Date","frequency":"week","metrics":[{"column":"Revenue","aggregation":"sum"}]}
+   - Metrics support count, sum, mean, median, min or max. A null column is allowed only for row count.
+   - For rankings with multiple metrics, include rank_by using the derived metric name, such as "sum(Revenue)".
+   - Time frequency must be explicitly supported by the request or conversation; never infer one silently.
+   - Use exact column names. Include explicit filters as query_dataset filter objects when requested.
+   - Never calculate values in the plan. Python computes and formats all evidence.
 """
 
 PLANNER_INSTRUCTIONS = """
@@ -133,9 +156,26 @@ called next to help answer the user's question, based on the dataset
 profile and the conversation so far.
 
 IMPORTANT RULES:
-- For numerical questions, filtering, grouping, rankings, dates and percentages use
-  query_dataset. Never answer by inventing a result or using whole-column summaries
-  for a filtered question. Use clarify when a required column or operation is unclear.
+- Route according to this policy:
+  * query_dataset: scalar/grouped aggregation, row selection, filters, percentages,
+    date_group summaries, and the existing single-metric grouped sum top-N ranking.
+  * advanced_analysis distribution: numerical or categorical distributions and summaries.
+  * deterministic analyze_relationships remains first for ordinary relationship/correlation
+    questions; advanced_analysis relationship handles explicit covariance requests and other
+    pairwise numeric requests that do not match that legacy route.
+  * advanced_analysis missing_patterns: per-column and co-missingness patterns.
+  * advanced_analysis outliers: general numeric outlier screening; product-price anomaly
+    interpretation remains with the existing specialized analysis route.
+  * advanced_analysis comparison/segmentation: multi-segment or multi-metric comparison,
+    with the requested grouping keys and metrics preserved.
+  * advanced_analysis ranking: bottom-N or rankings over metrics/aggregations outside
+    query_dataset's existing single-metric grouped sum ranking. Multiple metrics require rank_by.
+  * advanced_analysis trend/time_series: explicit time-bucket trends, changes or interval
+    diagnostics. Preserve the requested date column, metric and explicit frequency.
+  * clarify: missing/ambiguous required columns, metrics or frequency; unsupported requests
+    must not be redirected to an unrelated operation.
+- Do not assume a time frequency. If it is not stated and cannot be resolved from history,
+  use clarify. Never answer with invented calculations or unfiltered summaries for filtered asks.
 - Never substitute a different metric or column for the requested one.
 - Examples of query_dataset arguments
   total revenue: {"aggregations":[{"op":"sum","column":"Revenue"}]}
@@ -145,8 +185,8 @@ IMPORTANT RULES:
   monthly sales: {"date_group":{"column":"Date","frequency":"month"},"aggregations":[{"op":"sum","column":"Sales"}]}
   completed percentage: {"aggregations":[{"op":"percentage","column":"Status","value":"Completed"}]}
   Use category_examples in the profile to resolve literal values when available.
-- Use profile_dataset for structure, types and missing values. Use query_dataset
-  for calculations. Never use chat for dataset questions.
+- Use profile_dataset for structure and basic profile counts. Use the selected analytical
+  tool above for calculations. Never use chat for dataset questions.
 - Only use "chat" for clear non-data messages: greetings ("hi", "who are you"),
   thanks, or questions with absolutely nothing to do with the dataset.
 - Only use create_chart if the user explicitly asks to see/show/plot/visualize
@@ -251,6 +291,53 @@ def is_dataset_overview(question: str) -> bool:
     return any(re.fullmatch(pattern, text) for pattern in patterns)
 
 
+def advanced_analysis_action(question: str, dataset_profile: dict) -> dict | None:
+    """Route only narrow advanced intents that legacy deterministic routes intercept.
+
+    Ordinary relationship and product-price anomaly requests remain assigned to
+    their existing specialized handlers. Column references use the same exact
+    name matching as those handlers.
+    """
+    text = question.lower().strip()
+    if re.search(r"\b(chart|plot|graph|visuali[sz]e|heatmap|scatter)\b", text):
+        return None
+    if is_price_anomaly_question(question):
+        return None
+    if re.search(
+        r"\b(?:missing(?:[- ]data)? patterns?|missing(?: value| cell| column| field)s? patterns?|"
+        r"patterns? (?:of|in) missing(?: data| values?| cells?)|co[- ]missing(?:ness)?|"
+        r"which (?:columns|fields) are missing together)\b",
+        text,
+    ):
+        return {"tool": "advanced_analysis", "arguments": {"operation": "missing_patterns"}}
+
+    columns = [item["name"] for item in dataset_profile.get("columns_profile", [])]
+    named = columns_in_question(question, columns)
+    kinds = {item["name"]: item["detected_type"]
+             for item in dataset_profile.get("columns_profile", [])}
+    if re.search(r"\b(covariance|covariances|covary|covaries)\b", text):
+        selected = named or (
+            [name for name, kind in kinds.items() if kind == "numerical"]
+            if re.search(r"\b(all|every) (?:numeric|numerical) columns?\b", text) else []
+        )
+        if len(selected) >= 2 and all(kinds.get(name) == "numerical" for name in selected):
+            return {"tool": "advanced_analysis", "arguments": {
+                "operation": "relationship", "columns": selected,
+            }}
+        return {"tool": "clarify", "arguments": {}}
+
+    if re.search(r"\b(outliers?|anomal(?:y|ies)|unusual values?)\b", text) and not re.search(
+        r"\b(key insights|main insights|key findings|what stands out|what should i know)\b", text
+    ):
+        selected = named or [name for name, kind in kinds.items() if kind == "numerical"]
+        if selected and all(kinds.get(name) == "numerical" for name in selected):
+            return {"tool": "advanced_analysis", "arguments": {
+                "operation": "outliers", "columns": selected,
+            }}
+        return {"tool": "clarify", "arguments": {}}
+    return None
+
+
 def analytical_action(question: str) -> dict | None:
     """Resolve explicit analytical requests before a general planner can choose a tool."""
     tools = {
@@ -265,7 +352,7 @@ def analytical_action(question: str) -> dict | None:
     return {"tool": tool, "arguments": {}} if tool else None
 
 
-def plan_next_action(user_question: str, dataset_profile: dict, history: list = None) -> dict:
+def plan_next_action(user_question: str, dataset_profile: dict, history: list | None = None) -> dict:
     """
     Ask the LLM which tool to call next, given a user's question, the
     dataset's profile, and the recent conversation history.
@@ -311,7 +398,7 @@ Which tool should be called next? Respond with ONLY the JSON object.
     return decision
 
 
-def explain_result(user_question: str, tool_name: str, tool_result, history: list = None) -> str:
+def explain_result(user_question: str, tool_name: str, tool_result, history: list | None = None) -> str:
     """
     Ask the LLM to explain a tool's raw result in plain, natural language,
     directly answering the user's question, taking the conversation history

@@ -5,7 +5,7 @@ import re
 
 import pandas as pd
 
-from tools.dataset_loader import detect_column_type, parse_dates
+from tools.dataset_loader import coerce_numeric, detect_column_type, parse_dates
 
 AGGREGATIONS = {"sum", "mean", "median", "min", "max", "count", "distinct_count", "std", "percentage"}
 NUMERIC_AGGS = {"sum", "mean", "median", "min", "max", "std"}
@@ -22,9 +22,8 @@ def _column(df, name):
 
 
 def _numbers(series):
-    cleaned = series.astype("string").str.replace(",", "", regex=False).str.replace("$", "", regex=False).str.strip()
-    values = pd.to_numeric(cleaned, errors="coerce")
-    if (series.notna() & values.isna()).any() or values.isin([float("inf"), float("-inf")]).any():
+    values = coerce_numeric(series)
+    if (series.notna() & values.isna()).any():
         raise ValueError(f"Column {series.name!r} contains invalid numeric values.")
     return values
 

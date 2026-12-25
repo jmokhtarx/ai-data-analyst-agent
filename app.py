@@ -18,9 +18,20 @@ from pathlib import Path
 import streamlit as st
 
 from backend import session
-from backend.agent import load_dataset_into_chat, add_overview, add_user_message, answer_question
+from backend.agent import (
+    add_overview,
+    add_user_message,
+    answer_question,
+    load_dataset_into_chat,
+)
+from backend.preparation import (
+    apply_preparation_to_chat,
+    restore_canonical_dataset,
+    undo_preparation,
+)
 from backend.reports import build_report
-
+from tools.data_preparation import PreparationError
+from tools.dataset_loader import DatasetLoadError
 
 st.set_page_config(
     page_title="AI Data Analyst",
@@ -378,6 +389,164 @@ def reset_active_dataset():
     session.reset_dataset(st.session_state.chats[st.session_state.active_chat_id])
 
 
+def render_data_preparation(chat: dict, chat_id: str):
+    """Expose deterministic quality review and explicit preparation controls."""
+    key = f"prepare_{chat_id}"
+    with st.expander("Data quality & preparation", expanded=False):
+        assessment = chat.get("quality_assessment")
+        if assessment and assessment.findings:
+            for finding in assessment.findings[:12]:
+                message = f"{finding.rule_id} — {finding.explanation} ({finding.scope})"
+                if finding.severity == "error":
+                    st.error(message)
+                elif finding.severity == "warning":
+                    st.warning(message)
+                else:
+                    st.caption(message)
+        elif assessment is not None:
+            st.success("No quality findings were detected by the configured checks.")
+
+        notice = chat.pop("preparation_notice", None)
+        if notice:
+            st.success(notice)
+
+        columns = [item["name"] for item in chat["profile"]["columns_profile"]]
+        choices = {
+            "Drop rows with missing values": "drop_missing_rows",
+            "Drop columns by missingness": "drop_missing_columns",
+            "Impute missing values": "impute",
+            "Remove duplicate rows": "drop_duplicates",
+            "Convert a column type": "convert_type",
+            "Detect outliers": "detect_outliers",
+            "Treat outliers (explicit confirmation required)": "treat_outliers",
+            "Normalize string values": "normalize_strings",
+            "Select columns": "select_columns",
+            "Rename a column": "rename_columns",
+            "Create a derived numeric column": "derive_column",
+            "Filter rows": "filter_rows",
+            "Sort rows": "sort_rows",
+        }
+        label = st.selectbox("Operation", list(choices), key=f"{key}_operation")
+        operation = choices[label]
+        params = {}
+        selected_columns = []
+        if operation in {"drop_missing_rows", "impute", "normalize_strings", "select_columns",
+                         "detect_outliers", "treat_outliers"}:
+            selected_columns = st.multiselect("Columns", columns, key=f"{key}_columns")
+        elif operation == "drop_duplicates":
+            selected_columns = st.multiselect(
+                "Duplicate key columns (leave empty for full rows)", columns,
+                key=f"{key}_duplicate_columns",
+            )
+        elif operation in {"convert_type", "rename_columns", "sort_rows"}:
+            selected_column = st.selectbox("Column", columns, key=f"{key}_column")
+        if operation == "drop_missing_rows":
+            params["columns"] = selected_columns
+        elif operation == "drop_missing_columns":
+            params["threshold"] = st.slider(
+                "Drop columns at or above this missing fraction", 0.01, 1.0, 0.5,
+                key=f"{key}_threshold",
+            )
+        elif operation == "impute":
+            params["columns"] = selected_columns
+            params["method"] = st.selectbox(
+                "Imputation method", ["mean", "median", "mode", "value", "ffill", "bfill"],
+                key=f"{key}_impute_method",
+            )
+            if params["method"] == "value":
+                params["value"] = st.text_input("Explicit fill value", key=f"{key}_fill_value")
+        elif operation == "drop_duplicates":
+            params["columns"] = selected_columns
+        elif operation == "convert_type":
+            params.update(column=selected_column, target=st.selectbox(
+                "Target type", ["numeric", "date", "category", "string"], key=f"{key}_target_type",
+            ))
+        elif operation in {"detect_outliers", "treat_outliers"}:
+            params["columns"] = selected_columns
+            params["method"] = st.selectbox("Method", ["iqr", "zscore"], key=f"{key}_outlier_method")
+            if operation == "treat_outliers":
+                params["treatment"] = st.selectbox("Treatment", ["filter", "cap"], key=f"{key}_treatment")
+                params["confirmed"] = st.checkbox(
+                    "I reviewed the evidence and confirm this treatment", key=f"{key}_confirm_treatment",
+                )
+        elif operation == "normalize_strings":
+            params.update(columns=selected_columns, mode=st.selectbox(
+                "Normalization", ["strip", "casefold", "strip_casefold"], key=f"{key}_normalization",
+            ))
+        elif operation == "select_columns":
+            params["columns"] = selected_columns
+        elif operation == "rename_columns":
+            params["mapping"] = {selected_column: st.text_input(
+                "New column name", value=str(selected_column), key=f"{key}_new_column_name",
+            )}
+        elif operation == "derive_column":
+            left = st.selectbox("Left numeric column", columns, key=f"{key}_left")
+            operand_kind = st.selectbox("Right operand", ["Column", "Number"], key=f"{key}_operand_kind")
+            right = (st.selectbox("Right numeric column", columns, key=f"{key}_right_column")
+                     if operand_kind == "Column" else st.number_input("Right number", value=1.0, key=f"{key}_right_number"))
+            params.update(
+                name=st.text_input("New column name", key=f"{key}_derived_name"),
+                left=left,
+                operator=st.selectbox("Operation", ["add", "subtract", "multiply", "divide"], key=f"{key}_operator"),
+                right=right,
+            )
+        elif operation == "filter_rows":
+            filter_column = st.selectbox("Filter column", columns, key=f"{key}_filter_column")
+            filter_operator = st.selectbox(
+                "Filter operator", ["eq", "ne", "gt", "gte", "lt", "lte", "between", "is_missing", "not_missing"],
+                key=f"{key}_filter_operator",
+            )
+            if filter_operator == "between":
+                start = st.text_input("Range start", key=f"{key}_filter_start")
+                end = st.text_input("Range end", key=f"{key}_filter_end")
+                condition = {"column": filter_column, "op": filter_operator, "value": [start, end]}
+            elif filter_operator in {"is_missing", "not_missing"}:
+                condition = {"column": filter_column, "op": filter_operator}
+            else:
+                value = st.text_input("Filter value", key=f"{key}_filter_value")
+                condition = {"column": filter_column, "op": filter_operator, "value": value}
+            params["filters"] = [condition]
+        elif operation == "sort_rows":
+            params.update(column=selected_column, ascending=st.checkbox("Ascending", value=True, key=f"{key}_ascending"))
+
+        if st.button("Apply operation", key=f"{key}_apply", type="primary"):
+            try:
+                record = apply_preparation_to_chat(chat, operation, **params)
+            except PreparationError as exc:
+                st.error(str(exc))
+            else:
+                chat["preparation_notice"] = record.summary
+                st.rerun()
+
+        undo_col, restore_col = st.columns(2)
+        with undo_col:
+            if st.button("Undo last", key=f"{key}_undo", disabled=not chat.get("preparation_undo_states")):
+                try:
+                    record = undo_preparation(chat)
+                except PreparationError as exc:
+                    st.error(str(exc))
+                else:
+                    chat["preparation_notice"] = record["summary"]
+                    st.rerun()
+        with restore_col:
+            if st.button("Restore canonical", key=f"{key}_restore", disabled=chat.get("df") is chat.get("canonical_df")):
+                try:
+                    record = restore_canonical_dataset(chat)
+                except PreparationError as exc:
+                    st.error(str(exc))
+                else:
+                    chat["preparation_notice"] = record["summary"]
+                    st.rerun()
+        if chat.get("preparation_history"):
+            st.caption(f"Preparation history: {len(chat['preparation_history'])} recorded operation(s).")
+            for record in chat["preparation_history"][-5:]:
+                st.caption(
+                    f"{record['operation']}: {record['before_rows']}→{record['after_rows']} rows; "
+                    f"{record['before_columns']}→{record['after_columns']} columns; "
+                    f"{record['affected_cells']} affected cells"
+                )
+
+
 def ask_example(question):
     st.session_state.pending_question = question
 
@@ -445,9 +614,13 @@ with st.sidebar:
         uploaded_file = st.file_uploader("Upload dataset", type=["csv", "xlsx", "xls"], label_visibility="collapsed")
 
         if uploaded_file is not None:
-            with st.spinner("Loading and profiling dataset..."):
-                load_dataset_into_chat(active_chat, uploaded_file.name, uploaded_file.getvalue())
-            st.rerun()
+            try:
+                with st.spinner("Loading and profiling dataset..."):
+                    load_dataset_into_chat(active_chat, uploaded_file.name, uploaded_file.getvalue())
+            except DatasetLoadError as exc:
+                st.error(str(exc))
+            else:
+                st.rerun()
     else:
         profile = active_chat["profile"]
         render_dataset_card(active_chat["dataset_name"], profile)
@@ -495,6 +668,7 @@ else:
 
     with st.expander("Preview data", icon=":material/table_view:"):
         st.dataframe(active_chat["df"], width="stretch", height=350)
+    render_data_preparation(active_chat, active_id)
 
     for message in active_chat["messages"]:
         render_message(message)

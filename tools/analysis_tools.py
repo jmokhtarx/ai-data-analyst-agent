@@ -15,7 +15,7 @@ This file is the "Python/Pandas performs the calculation" layer.
 
 import pandas as pd
 
-from tools.dataset_loader import detect_column_type, parse_dates
+from tools.dataset_loader import coerce_numeric, detect_column_type, parse_dates
 
 
 def _analyze_numerical(series: pd.Series) -> dict:
@@ -26,16 +26,7 @@ def _analyze_numerical(series: pd.Series) -> dict:
     as strings (e.g. "1,000" or "$500") by cleaning and coercing them
     to actual numbers first, instead of assuming the dtype is already numeric.
     """
-    non_null = series.dropna()
-
-    if not pd.api.types.is_numeric_dtype(non_null):
-        cleaned = (
-            non_null.astype(str)
-            .str.replace(",", "", regex=False)
-            .str.replace("$", "", regex=False)
-            .str.strip()
-        )
-        non_null = pd.to_numeric(cleaned, errors="coerce").dropna()
+    non_null = coerce_numeric(series).dropna()
 
     if non_null.empty:
         return {"mean": None, "median": None, "min": None, "max": None, "std": None, "sum": None}
@@ -62,7 +53,8 @@ def _analyze_categorical(series: pd.Series, top_n: int = 5) -> dict:
 
 def _analyze_datetime(series: pd.Series) -> dict:
     """Min, max, and range for a datetime column."""
-    non_null = parse_dates(series.dropna()).dropna()
+    values = series if pd.api.types.is_datetime64_any_dtype(series) else parse_dates(series)
+    non_null = values.dropna()
 
     if non_null.empty:
         return {"min_date": None, "max_date": None, "range_days": None}
@@ -76,7 +68,7 @@ def _analyze_datetime(series: pd.Series) -> dict:
     }
 
 
-def analyze_dataset(df: pd.DataFrame, column_types: dict = None) -> dict:
+def analyze_dataset(df: pd.DataFrame, column_types: dict | None = None) -> dict:
     """
     Compute descriptive statistics for every column in the dataset,
     using the appropriate analysis based on each column's detected type.

@@ -16,8 +16,10 @@ secondaryBackgroundColor = "#161d27"
 borderColor = "#1f2630"
 
 [server]
-# Max upload size in MB (Streamlit's default is 200)
-maxUploadSize = 5000
+# Keep Streamlit's ingress limit aligned with the application default.
+# DATASET_MAX_UPLOAD_MB can lower the application-level limit; raising it
+# above this outer limit requires changing this setting as well.
+maxUploadSize = 200
 
 [client]
 toolbarMode = "minimal"

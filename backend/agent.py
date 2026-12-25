@@ -15,6 +15,11 @@ from pathlib import Path
 
 import pandas as pd
 
+from tools.advanced_analysis import (
+    execute_analysis,
+    format_analysis_result,
+    validate_analysis_plan,
+)
 from tools.analysis_tools import analyze_dataset
 from tools.analyst_insights import (
     column_role,
@@ -28,10 +33,18 @@ from tools.analyst_insights import (
 from tools.analytical_contracts import ColumnProfile, OverviewEvidence
 from tools.analytical_validation import ContractError
 from tools.chart_tools import create_chart, find_column
-from tools.dataset_loader import detect_column_type, load_dataset, profile_dataset
+from tools.data_profiling import profile_dataframe
+from tools.data_quality import assess_data_quality
+from tools.dataset_loader import (
+    DatasetLoadError,
+    detect_column_type,
+    load_dataset_with_quality,
+    validate_dataset_upload_size,
+)
 from tools.llm_client import LLMError
 from tools.planner import (
     PlannerResponseError,
+    advanced_analysis_action,
     analytical_action,
     is_dataset_overview,
     plan_next_action,
@@ -164,25 +177,88 @@ def load_dataset_into_chat(chat: dict, file_name: str, file_bytes: bytes):
     the "Dataset loaded" message. The LLM-written overview is slower, so it
     is left for add_overview() (chat["overview_pending"] is set).
     """
-    suffix = Path(file_name).suffix
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(file_bytes)
-        tmp_path = tmp.name
+    validate_dataset_upload_size(len(file_bytes), file_name)
+    try:
+        temp_directory = tempfile.TemporaryDirectory(prefix="ai_data_analyst_upload_")
+    except OSError as exc:
+        raise DatasetLoadError(
+            "Temporary upload storage could not be created.",
+            code="temporary_file_create_failed",
+        ) from exc
+    failed = False
+    try:
+        suffix = Path(file_name).suffix
+        tmp_path = Path(temp_directory.name) / f"upload{suffix}"
+        try:
+            tmp_path.write_bytes(file_bytes)
+        except OSError as exc:
+            raise DatasetLoadError(
+                "The uploaded file could not be written to temporary storage.",
+                code="temporary_file_write_failed",
+            ) from exc
 
-    chat["df"] = load_dataset(tmp_path)
-    chat["profile"] = profile_dataset(chat["df"])
-    chat["dataset_name"] = file_name
+        loaded = load_dataset_with_quality(tmp_path)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            cleanup_temporary_upload_directory(temp_directory)
+        except DatasetLoadError as exc:
+            if not failed:
+                raise
+            logger.error("Temporary upload cleanup failed after another error (%s)", exc.code)
+
+    # The temporary file is no longer needed. Build all derived state before
+    # replacing the current session dataset so a failed profile keeps the old one.
+    profile_result = profile_dataframe(loaded.data, ingestion=loaded.quality)
+    profile = profile_result.to_legacy_dict(loaded.quality)
+    quality_assessment = assess_data_quality(loaded.data, profile_result, loaded.quality)
+    column_types = {c["name"]: c["detected_type"] for c in profile["columns_profile"]}
+    analysis = analyze_dataset(loaded.data, column_types)
+    quality_note = ""
+    if loaded.quality.completely_empty_rows or loaded.quality.repeated_header_rows:
+        quality_note = (
+            f" Structural rows excluded: {loaded.quality.completely_empty_rows:,} completely empty, "
+            f"{loaded.quality.repeated_header_rows:,} exact repeated headers."
+        )
+    chat.update(
+        df=loaded.data,
+        canonical_df=loaded.data,
+        source_df=loaded.source_data,
+        quality=loaded.quality,
+        profile_result=profile_result,
+        profile=profile,
+        quality_assessment=quality_assessment,
+        dataset_name=file_name,
+        analysis=analysis,
+        last_query=None,
+        last_insight=None,
+        preparation_history=[],
+        preparation_history_truncated=False,
+        preparation_undo_states=[],
+        overview_pending=True,
+    )
     if chat["title"] == "New chat":
         chat["title"] = file_name
     chat["messages"].append({
         "role": "assistant",
         "content": f"Dataset loaded: {file_name} "
-                   f"({chat['profile']['rows']} rows, {chat['profile']['columns']} columns).",
+                   f"({profile['rows']} rows, {profile['columns']} columns).{quality_note}",
     })
 
-    column_types = {c["name"]: c["detected_type"] for c in chat["profile"]["columns_profile"]}
-    chat["analysis"] = analyze_dataset(chat["df"], column_types)
-    chat["overview_pending"] = True
+
+def cleanup_temporary_upload_directory(temp_directory) -> None:
+    """Remove only an upload-owned TemporaryDirectory; safe to call repeatedly."""
+    try:
+        temp_directory.cleanup()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise DatasetLoadError(
+            "Temporary upload storage could not be removed.",
+            code="temporary_file_cleanup_failed",
+        ) from exc
 
 
 def add_overview(chat: dict):
@@ -203,8 +279,24 @@ def _dataset_overview(chat: dict) -> str:
     fields = ", ".join(names[:4]) + (" and other fields" if len(names) > 4 else "")
     lines = [
         (f"The dataset has {profile['rows']:,} rows and {profile['columns']:,} columns, "
-         f"with {profile['duplicate_rows']:,} duplicate rows."),
+         f"with {profile['duplicate_rows']:,} duplicate rows and "
+         f"{profile.get('memory_bytes', 0) / (1024 * 1024):,.2f} MiB of in-memory data."),
     ]
+    distribution = profile.get("type_distribution") or {}
+    if distribution:
+        lines.append("Column types: " + ", ".join(
+            f"{kind} {count}" for kind, count in sorted(distribution.items())
+        ) + ".")
+    empty_columns = profile.get("completely_empty_columns") or []
+    if empty_columns:
+        lines.append("Completely empty columns: " + ", ".join(map(str, empty_columns)) + ".")
+    quality = profile.get("ingestion_quality")
+    if quality and (quality["completely_empty_rows"] or quality["repeated_header_rows"]):
+        lines.append(
+            f"Ingestion excluded {quality['completely_empty_rows']:,} completely empty rows and "
+            f"{quality['repeated_header_rows']:,} exact repeated header rows from "
+            f"{quality['original_row_count']:,} source records."
+        )
     if fields:
         lines.append(f"It appears to contain records described by {fields}.")
     lines.append("")
@@ -214,12 +306,25 @@ def _dataset_overview(chat: dict) -> str:
         role = column_role(name, kind)
         details = [kind, role]
         stats = (analysis.get(name) or {}).get("stats") or {}
+        profile_details = column.get("numeric_summary") or {}
         if kind == "numerical" and not role.startswith("possible identifier") and stats.get("min") is not None and stats.get("max") is not None:
             details.append(f"range {stats['min']:,.2f} to {stats['max']:,.2f}")
+            if profile_details.get("median") is not None:
+                details.append(f"median {profile_details['median']:,.2f}")
+            if profile_details.get("iqr") is not None:
+                details.append(f"IQR {profile_details['iqr']:,.2f}")
         elif kind == "datetime" and stats.get("min_date") is not None:
-            details.append(f"dates {stats['min_date']} to {stats['max_date']}")
+            date_details = column.get("datetime_summary") or {}
+            cadence = date_details.get("temporal_granularity", "unknown")
+            details.append(f"dates {stats['min_date']} to {stats['max_date']} ({cadence})")
         elif kind == "categorical" and stats.get("mode") is not None:
             details.append(f"most frequent value {stats['mode']!r}")
+            category_details = column.get("categorical_summary") or {}
+            top_categories = category_details.get("top_categories", [])[:3]
+            if top_categories:
+                details.append("top values " + ", ".join(
+                    f"{item['value']!r} ({item['percentage']:.1f}%)" for item in top_categories
+                ))
         elif kind == "text" and chat.get("df") is not None:
             values = chat["df"][name].dropna()
             if not values.empty:
@@ -229,7 +334,25 @@ def _dataset_overview(chat: dict) -> str:
             details.append(f"{column['unique_values']:,} distinct values")
         if column["missing_values"]:
             details.append(f"{column['missing_values']:,} missing")
+            details.append(f"{column.get('missing_percentage', 0):.1f}% missing")
+        if column.get("invalid_numeric_values"):
+            details.append(f"{column['invalid_numeric_values']:,} invalid numeric values")
+        if column.get("invalid_date_values"):
+            details.append(f"{column['invalid_date_values']:,} invalid date values")
         lines.append(f"- {name} — " + ", ".join(details))
+    assessment = chat.get("quality_assessment")
+    if assessment and assessment.findings:
+        warnings = [finding for finding in assessment.findings if finding.severity in {"warning", "error"}]
+        if warnings:
+            lines.extend(["", "Quality findings:"])
+            lines.extend(f"- {finding.explanation} Scope: {finding.scope}; affected: {finding.affected_count}."
+                         for finding in warnings[:5])
+        recommendations = []
+        for finding in assessment.findings:
+            if finding.severity in {"warning", "error"} and finding.recommendation not in recommendations:
+                recommendations.append(finding.recommendation)
+        if recommendations:
+            lines.append("Preparation recommendations: " + " ".join(recommendations[:3]))
     return "\n".join(lines)
 
 
@@ -294,7 +417,9 @@ def _run_question(chat: dict, question: str):
         }
     # Explicit analytical questions must reach their text-producing tools even
     # if a general planner would choose an overview or a chart instead.
-    decision = analytical_action(question)
+    decision = advanced_analysis_action(question, profile)
+    if decision is None:
+        decision = analytical_action(question)
     if decision is None:
         decision = plan_next_action(question, profile, chat["messages"])
     tool = decision["tool"]
@@ -337,7 +462,12 @@ def _run_question(chat: dict, question: str):
             if analysis_df.empty:
                 return f"No records matched {date_scope}.", None
 
-    if tool == "query_dataset":
+    if tool == "advanced_analysis":
+        plan = validate_analysis_plan(arguments, chat["df"])
+        result = execute_analysis(chat["df"], plan, chat.get("quality"))
+        chat["last_insight"] = result
+        reply_text = format_analysis_result(result)
+    elif tool == "query_dataset":
         try:
             result = execute_query(chat["df"], arguments)
             if contract_mapping is not None:
@@ -440,12 +570,11 @@ def _apply_chart_guardrail(df, arguments: dict):
     requested_type = arguments.get("chart_type", "bar")
     x_col = find_column(df, arguments.get("x_column"))
     y_col = find_column(df, arguments.get("y_column"))
-    if requested_type == "bar" and x_col and y_col:
-        if (
-            detect_column_type(df[x_col]) == "numerical"
-            and detect_column_type(df[y_col]) == "numerical"
-        ):
-            arguments["chart_type"] = "scatter"
+    if requested_type == "bar" and x_col and y_col and (
+        detect_column_type(df[x_col]) == "numerical"
+        and detect_column_type(df[y_col]) == "numerical"
+    ):
+        arguments["chart_type"] = "scatter"
 
 
 def _describe_chart(chart_info: dict) -> str:

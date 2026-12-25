@@ -7,7 +7,7 @@ import re
 import numpy as np
 import pandas as pd
 
-from tools.dataset_loader import parse_dates
+from tools.dataset_loader import coerce_numeric, parse_dates
 
 try:
     from scipy import stats as scipy_stats
@@ -72,7 +72,8 @@ def column_role(name, kind):
     }.get(kind, "type not determined")
 
 
-def _columns_in_question(question, columns):
+def columns_in_question(question, columns):
+    """Return exact dataset column-name mentions in question order."""
     matches = []
     for col in columns:
         name = str(col)
@@ -94,11 +95,7 @@ def _kind_map(profile):
 
 def _clean(series, kind):
     if kind == "numerical":
-        values = pd.to_numeric(
-            series.astype("string").str.replace(",", "", regex=False).str.replace("$", "", regex=False).str.strip(),
-            errors="coerce",
-        )
-        return values.replace([np.inf, -np.inf], pd.NA)
+        return coerce_numeric(series)
     if kind == "datetime":
         return parse_dates(series)
     return series
@@ -188,7 +185,7 @@ def _pair(df, kinds, left, right):
 def relationship_analysis(df, profile, question):
     """Analyze named pairs, or one representative pair per type combination."""
     kinds = _kind_map(profile)
-    named = _columns_in_question(question, kinds)
+    named = columns_in_question(question, kinds)
     if len(named) == 1:
         return {"error": "Please specify the other column you want to compare."}
     if len(named) > 2:
@@ -253,7 +250,7 @@ def _within_product_context(df, left, right, product):
 def driver_analysis(df, profile, question):
     """Compare a specified outcome with candidate features without inferring causes."""
     kinds = _kind_map(profile)
-    named = _columns_in_question(question, kinds)
+    named = columns_in_question(question, kinds)
     if len(named) != 1:
         return {"error": "Which outcome column should I investigate for possible associations?"}
     target = named[0]
@@ -450,6 +447,11 @@ def _business_number(value):
     return f"{float(value):,.2f}".rstrip("0").rstrip(".")
 
 
+def _quality_columns(profile):
+    quality = profile.get("ingestion_quality") or {}
+    return {item["column"]: item for item in quality.get("columns", [])}
+
+
 def _business_metrics(df, roles):
     metrics = pd.DataFrame(index=df.index)
     for key in ("quantity", "price", "revenue"):
@@ -497,7 +499,8 @@ def product_revenue_analysis(df, profile, question):
             "top_share": top_sum / categorized_total if categorized_total > 0 else None,
             "top_three_revenue": top_sum, "top_count": min(3, len(grouped)),
             "selected_count": len(selected), "selected_revenue": float(selected.sum()),
-            "explicit_top": bool(match), "categorized_products": len(grouped)}}
+            "explicit_top": bool(match), "categorized_products": len(grouped)},
+            "ingestion_quality": profile.get("ingestion_quality")}
 
 
 def _business_insights(df, profile):
@@ -596,7 +599,9 @@ def _business_insights(df, profile):
         suffix = " after excluding repeated column headers" if header.any() else ""
         add("orders", f"The {len(df):,} records contain {count:,} distinct nonmissing order IDs{suffix}.",
             records=len(df), orders=count)
-    invalid = {col: int((df[col].notna() & metrics[key].isna()).sum())
+    quality_by_column = _quality_columns(profile)
+    invalid = {col: quality_by_column.get(col, {}).get(
+                   "invalid_numeric_values", int((df[col].notna() & metrics[key].isna()).sum()))
                for key, col in (("quantity", quantity), ("price", price), ("revenue", revenue))
                if col is not None and key in metrics}
     for col, count in invalid.items():
@@ -637,7 +642,10 @@ def product_price_analysis(df, profile):
     invalid_mask = raw.notna() & cleaned.isna()
     headers = raw.astype("string").str.strip().str.casefold().eq(str(roles["price"]).casefold()).fillna(False)
     nonpositive_mask = (cleaned <= 0).fillna(False)
-    invalid = int(invalid_mask.sum())
+    quality_by_column = _quality_columns(profile)
+    price_quality = quality_by_column.get(roles["price"])
+    invalid = (int(price_quality["invalid_numeric_values"]) if price_quality is not None
+               else int(invalid_mask.sum()))
     nonpositive = int(nonpositive_mask.sum())
     positive = cleaned[cleaned > 0].dropna().astype(float)
     groups = _price_group_summaries(positive, df[roles["product"]]) if "product" in roles else []
@@ -649,8 +657,13 @@ def product_price_analysis(df, profile):
             if counts.sum():
                 quality_groups.append({"product": str(name), "invalid": int(counts["invalid"]),
                                        "nonpositive": int(counts["nonpositive"])})
-    return {"price_analysis": {"n": len(positive), "missing": int(raw.isna().sum()), "invalid": invalid,
-            "nonpositive": nonpositive, "repeated_headers": int(headers.sum()), "quality_groups": quality_groups,
+    ingestion_quality = profile.get("ingestion_quality") or {}
+    missing = int(price_quality["missing_values"]) if price_quality is not None else int(raw.isna().sum())
+    repeated_headers = int(ingestion_quality.get("repeated_header_rows", headers.sum()))
+    return {"price_analysis": {"n": len(positive), "missing": missing, "invalid": invalid,
+            "nonpositive": nonpositive, "repeated_headers": repeated_headers,
+            "empty_rows": int(ingestion_quality.get("completely_empty_rows", 0)),
+            "quality_groups": quality_groups,
             "groups": groups, "product_available": "product" in roles,
             "median": float(positive.median()) if len(positive) else None,
             "min": float(positive.min()) if len(positive) else None,
@@ -711,6 +724,7 @@ def format_insights(result):
         lines = [f"### Products by {label}",
                  (f"Denominator: {_business_number(total)} in categorized {label}, summed over valid revenue "
                   "records with a nonmissing product.")]
+        lines.extend(_ingestion_quality_lines(result.get("ingestion_quality")))
         if not math.isclose(ranking["all_valid_total"], total):
             lines.append(f"All valid records total {_business_number(ranking['all_valid_total'])}, "
                          "including records without a product.")
@@ -754,7 +768,9 @@ def _format_price_analysis(result):
     lines.append(f"Excluded {result['invalid']:,} invalid or nonfinite, {result['nonpositive']:,} nonpositive, "
                  f"and {result['missing']:,} missing prices from this summary.")
     if result["repeated_headers"]:
-        lines.append(f"{result['repeated_headers']:,} invalid values match the price column header.")
+        lines.append(f"Ingestion excluded {result['repeated_headers']:,} repeated header rows as structural records.")
+    if result.get("empty_rows"):
+        lines.append(f"Ingestion excluded {result['empty_rows']:,} completely empty rows as structural records.")
     groups = result["groups"]
     if not result["product_available"]:
         lines.append("Product information is unavailable, so within-product comparisons cannot be made.")
@@ -795,3 +811,25 @@ def _format_price_analysis(result):
                  "variation, discounts or data-entry issues. Check source records and pricing rules before "
                  "classifying or changing values. Nonpositive prices may also reflect returns or free items.")
     return "\n".join(lines)
+
+
+def _ingestion_quality_lines(quality):
+    """Describe structural exclusions and cell parse failures as separate evidence."""
+    if not quality:
+        return []
+    lines = []
+    empty_rows = quality.get("completely_empty_rows", 0)
+    repeated_headers = quality.get("repeated_header_rows", 0)
+    if empty_rows or repeated_headers:
+        lines.append(
+            f"Ingestion excluded {empty_rows:,} completely empty rows and "
+            f"{repeated_headers:,} exact repeated header rows."
+        )
+    for item in quality.get("columns", []):
+        invalid = item.get("invalid_numeric_values", 0) + item.get("invalid_date_values", 0)
+        if invalid:
+            lines.append(
+                f"{item['column']} has {item.get('missing_values', 0):,} missing and {invalid:,} invalid "
+                "typed values; invalid values are excluded from calculations."
+            )
+    return lines
