@@ -217,7 +217,10 @@ def _report_sections(dataset_name, profile, analysis, messages, analytical_resul
 
 def _output_path(dataset_name: str, extension: str) -> Path:
     safe_name = "".join(c if c.isalnum() else "_" for c in dataset_name).strip("_") or "dataset"
-    return REPORTS_DIR / f"report_{safe_name}_{uuid.uuid4().hex[:8]}.{extension}"
+    suffix = f"_{uuid.uuid4().hex[:8]}.{extension}"
+    budget = max(8, min(80, 230 - len(str(REPORTS_DIR)) - len(suffix) - len("report_")))
+    safe_name = safe_name[:budget].rstrip("_") or "dataset"
+    return REPORTS_DIR / f"report_{safe_name}{suffix}"
 
 
 def generate_pdf_report(

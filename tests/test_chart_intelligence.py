@@ -86,3 +86,11 @@ def test_categorical_count_chart_does_not_select_unrelated_measure(mixed_data, c
     result = chart_tools.create_chart(mixed_data, "bar", "Region")
     assert result["y_column"] is None
     assert Path(result["path"]).is_file()
+
+
+def test_high_cardinality_text_column_can_be_plotted_as_counts(chart_dir):
+    frame = pd.DataFrame({"Reference": [f"ref-{i}" for i in range(30)]})
+    assert chart_tools.select_chart_type(frame, "show distribution", "Reference") == "bar"
+    result = chart_tools.create_chart(frame, "bar", "Reference")
+    assert result["y_column"] is None
+    assert Path(result["path"]).is_file()

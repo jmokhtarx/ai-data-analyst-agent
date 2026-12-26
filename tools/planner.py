@@ -96,7 +96,7 @@ You have access to these tools:
      - chart_type: optional; if omitted, the application selects a type from the question and column types.
        If supplied, use one of "bar", "line", "histogram", "scatter", "pie", "heatmap".
      - x_column: name of the column for the x-axis (not needed for heatmap)
-     - y_column: name of the column for the y-axis (required for bar/line/scatter/pie, omit for histogram and heatmap)
+     - y_column: name of the numeric column for the y-axis; optional for a categorical count bar, omit for histogram and heatmap
      - use_last_query: true only when charting a previous calculated result; use its output column names.
    - Use "heatmap" when the user asks about correlation, relationships between
      numeric variables, or "how strongly X relates to Y" across many variables at once.

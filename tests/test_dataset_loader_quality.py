@@ -259,3 +259,41 @@ def test_empty_dataset_reports_structural_counts(tmp_path):
     assert caught.value.quality.original_row_count == 2
     assert caught.value.quality.completely_empty_rows == 1
     assert caught.value.quality.repeated_header_rows == 1
+
+
+@pytest.mark.parametrize("suffix", [".csv", ".xlsx"])
+def test_duplicate_source_column_names_are_rejected_explicitly(tmp_path, suffix):
+    path = tmp_path / f"duplicate{suffix}"
+    if suffix == ".csv":
+        path.write_text("Value,Value\n1,2\n", encoding="utf-8")
+    else:
+        pd.DataFrame([["Value", "Value"], [1, 2]]).to_excel(path, header=False, index=False)
+
+    with pytest.raises(DatasetLoadError) as caught:
+        load_dataset_with_quality(path)
+
+    assert caught.value.code == "duplicate_columns"
+    assert "Rename the source columns" in str(caught.value)
+
+
+@pytest.mark.parametrize("suffix", [".csv", ".xlsx"])
+def test_empty_files_are_rejected_with_empty_dataset_code(tmp_path, suffix):
+    path = tmp_path / f"empty{suffix}"
+    if suffix == ".csv":
+        path.write_bytes(b"")
+    else:
+        pd.DataFrame({"Value": pd.Series(dtype="float64")}).to_excel(path, index=False)
+
+    with pytest.raises(DatasetLoadError) as caught:
+        load_dataset_with_quality(path)
+
+    assert caught.value.code == "empty_dataset"
+
+
+def test_duplicate_rows_are_preserved_and_reported(tmp_path):
+    path = tmp_path / "duplicate-rows.csv"
+    path.write_text("Group,Value\nA,1\nA,1\nB,2\n", encoding="utf-8")
+    loaded = load_dataset_with_quality(path)
+    profile = profile_dataset(loaded.data, loaded.quality)
+    assert len(loaded.data) == 3
+    assert profile["duplicate_rows"] == 1

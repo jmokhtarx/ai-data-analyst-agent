@@ -140,7 +140,8 @@ def select_chart_type(df: pd.DataFrame, question: str = "", x_column=None, y_col
 
 def _chart_column_kind(df: pd.DataFrame, column) -> str:
     from tools.dataset_loader import detect_column_type
-    return detect_column_type(df[column])
+    kind = detect_column_type(df[column])
+    return "categorical" if kind == "text" else kind
 
 
 def _number_format(values: pd.Series) -> str:
@@ -148,6 +149,14 @@ def _number_format(values: pd.Series) -> str:
     if numeric.size and np.allclose(numeric, np.round(numeric), rtol=0, atol=1e-9):
         return "{x:,.0f}"
     return "{x:,.2f}"
+
+
+def _safe_file_component(value, fallback: str, directory: Path, extension: str) -> str:
+    component = "".join(char if char.isalnum() else "_" for char in str(value)).strip("_")
+    # Leave room for a UUID and extension while staying below Windows' legacy
+    # MAX_PATH boundary, including long pytest and user-selected output roots.
+    budget = max(8, min(80, 230 - len(str(directory)) - len(extension) - 10))
+    return (component or fallback)[:budget].rstrip("_") or fallback
 
 
 def _resolve_column(df: pd.DataFrame, requested, kind: str):
@@ -308,7 +317,8 @@ def create_chart(
         fig.tight_layout()
 
         unique_suffix = uuid.uuid4().hex[:8]
-        output_name = filename or "heatmap_correlation"
+        output_name = _safe_file_component(filename or "heatmap_correlation", "heatmap_correlation",
+                                           CHARTS_DIR, ".png")
         output_path = CHARTS_DIR / f"{output_name}_{unique_suffix}.png"
         fig.savefig(output_path, dpi=140, facecolor=BG_COLOR)
         plt.close(fig)
@@ -478,9 +488,9 @@ def create_chart(
         fig.tight_layout()
 
     unique_suffix = uuid.uuid4().hex[:8]
-    output_name = filename or f"{chart_type}_{resolved_x}" + (
+    output_name = _safe_file_component(filename or f"{chart_type}_{resolved_x}" + (
         f"_{resolved_y}" if resolved_y and chart_type != "histogram" else ""
-    )
+    ), chart_type, CHARTS_DIR, ".png")
     output_path = CHARTS_DIR / f"{output_name}_{unique_suffix}.png"
     fig.savefig(output_path, dpi=140, facecolor=BG_COLOR)
     plt.close(fig)

@@ -50,6 +50,71 @@ def test_groups_and_ranking(transactions):
     assert bottom["rows"][0]["total"] == 40
 
 
+def test_vectorized_group_metrics_match_pandas_with_missing_keys_and_values():
+    frame = pd.DataFrame({"group": ["A", "A", "B", None, "B"],
+                          "value": [1.5, None, 4.0, 2.0, 8.0],
+                          "label": ["x", "x", "y", "x", None]})
+    result = execute_query(frame, {"group_by": ["group"], "aggregations": [
+        {"op": "sum", "column": "value", "alias": "sum"},
+        {"op": "mean", "column": "value", "alias": "mean"},
+        {"op": "count", "column": "value", "alias": "valid"},
+        {"op": "count", "alias": "rows"},
+        {"op": "distinct_count", "column": "label", "alias": "labels"},
+        {"op": "max", "column": "value", "alias": "max"},
+    ]})
+    actual = {row["group"]: row for row in result["rows"]}
+    expected = frame.groupby("group", dropna=False, sort=False).agg(
+        sum=("value", lambda values: values.sum(min_count=1)), mean=("value", "mean"),
+        valid=("value", "count"), rows=("value", "size"), labels=("label", "nunique"),
+        max=("value", "max"),
+    )
+    for group, row in expected.iterrows():
+        key = None if pd.isna(group) else group
+        for column in expected.columns:
+            if pd.isna(row[column]):
+                assert actual[key][column] is None
+            else:
+                assert actual[key][column] == pytest.approx(row[column])
+
+
+def test_tuple_valued_single_group_key_is_not_split_into_multiple_keys():
+    frame = pd.DataFrame({"group": pd.Series([("A", 1), ("A", 1), ("B", 2)], dtype=object),
+                          "value": [2, 3, 7]})
+    result = execute_query(frame, {"group_by": ["group"],
+                                   "aggregations": [{"op": "sum", "column": "value", "alias": "total"}]})
+    assert result["rows"] == [{"group": ("A", 1), "total": 5}, {"group": ("B", 2), "total": 7}]
+
+
+def test_high_cardinality_formatted_query_response_is_bounded():
+    frame = pd.DataFrame({"key": [f"group-{index}" for index in range(150)], "amount": range(150)})
+    result = execute_query(frame, {"group_by": ["key"],
+                                   "aggregations": [{"op": "sum", "column": "amount", "alias": "total"}]})
+    text = format_query_result(result)
+    assert text.count("\n-") == 100
+    assert "first 100 of 150 result rows" in text
+    displayed_rows = [line for line in text.splitlines() if line.startswith("- ")]
+    assert not any("group-149" in line for line in displayed_rows)
+
+
+@pytest.mark.parametrize(("adjusted_group", "adjusted_value", "expected_extreme"), [
+    (149, 1000, "group-149 has the highest total (1,000)"),
+    (148, -1, "group-148 the lowest (-1)"),
+])
+def test_extrema_use_all_groups_beyond_display_preview(adjusted_group, adjusted_value, expected_extreme):
+    values = list(range(150))
+    values[adjusted_group] = adjusted_value
+    frame = pd.DataFrame({"key": [f"group-{index}" for index in range(150)], "amount": values})
+    result = execute_query(frame, {"group_by": ["key"],
+                                   "aggregations": [{"op": "sum", "column": "amount", "alias": "total"}]})
+
+    text = format_query_result(result)
+
+    assert sum(line.startswith("- ") for line in text.splitlines()) == 100
+    assert "Showing the first 100 of 150 result rows" in text
+    assert "Across 150 groups with numeric values" in text
+    assert expected_extreme in text
+
+
 def test_ties_are_stable(transactions):
     df = transactions.assign(Revenue=10)
     result = query(df, group_by=["Status"], sort={"column": "total", "direction": "desc"})

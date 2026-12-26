@@ -42,3 +42,17 @@ def test_agent_successful_chart(chart_chat, monkeypatch):
     reply = agent.answer_question(chart_chat, "Chart sales by region")
     assert Path(reply["image"]).is_file()
     assert "Bar chart" in reply["content"]
+
+
+def test_chart_storage_failure_returns_safe_user_message(chart_chat, monkeypatch):
+    monkeypatch.setattr(agent, "plan_next_action", lambda *_: {
+        "tool": "create_chart", "arguments": {"chart_type": "bar", "x_column": "Region",
+                                                   "y_column": "Sales Amount"},
+    })
+    monkeypatch.setattr(agent, "create_chart", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        OSError("private storage path detail")
+    ))
+    reply = agent.answer_question(chart_chat, "Chart sales by region")
+    assert reply["image"] is None
+    assert "I couldn't create a chart" in reply["content"]
+    assert "private storage path detail" not in reply["content"]

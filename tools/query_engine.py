@@ -11,6 +11,7 @@ AGGREGATIONS = {"sum", "mean", "median", "min", "max", "count", "distinct_count"
 NUMERIC_AGGS = {"sum", "mean", "median", "min", "max", "std"}
 FILTERS = {"eq", "ne", "gt", "gte", "lt", "lte", "between", "is_missing", "not_missing"}
 DATE_FREQUENCIES = {"day": "D", "month": "M", "year": "Y"}
+MAX_FORMATTED_QUERY_ROWS = 100
 
 
 def _column(df, name):
@@ -104,6 +105,35 @@ def _plain(value):
     return value
 
 
+def _vectorized_group_rows(work: pd.DataFrame, group_cols: list[str], metrics: list[dict], names: list[str]) -> list[dict]:
+    """Aggregate ordinary grouped metrics in pandas instead of slicing every group in Python."""
+    grouped = work.groupby(group_cols, dropna=False, sort=False, observed=True)
+    group_index = grouped.size().index
+    values = pd.DataFrame(index=group_index)
+    for metric, name in zip(metrics, names):
+        op, column = metric["op"], metric.get("column")
+        if op == "count" and column is None:
+            values[name] = grouped.size()
+        elif op == "count":
+            values[name] = grouped[column].count()
+        elif op == "distinct_count":
+            values[name] = grouped[column].nunique(dropna=True)
+        elif op == "sum":
+            values[name] = grouped[column].sum(min_count=1)
+        else:
+            values[name] = getattr(grouped[column], op)()
+
+    key_values = list(group_index)
+    columns = {name: values[name].tolist() for name in names}
+    rows = []
+    for position, key in enumerate(key_values):
+        key = (key,) if len(group_cols) == 1 else key if isinstance(key, tuple) else (key,)
+        row = dict(zip(group_cols, map(_plain, key)))
+        row.update({name: _plain(columns[name][position]) for name in names})
+        rows.append(row)
+    return rows
+
+
 def execute_query(df: pd.DataFrame, spec: dict) -> dict:
     """Execute a constrained query. Missing group keys form their own group.
 
@@ -192,32 +222,32 @@ def execute_query(df: pd.DataFrame, spec: dict) -> dict:
         if metric["op"] in NUMERIC_AGGS:
             col = metric["column"]
             work[col] = _numbers(work[col])
-    if group_cols:
-        parts = work.groupby(group_cols, dropna=False, sort=False, observed=True)
+    if group_cols and all(metric["op"] != "percentage" for metric in metrics):
+        rows = _vectorized_group_rows(work, group_cols, metrics, names)
     else:
-        parts = [((), work)]
-    rows = []
-    for key, frame in parts:
-        key = key if isinstance(key, tuple) else (key,)
-        row = dict(zip(group_cols, map(_plain, key)))
-        for metric, name in zip(metrics, names):
-            op, col = metric["op"], metric.get("column")
-            series = frame[col] if col is not None else None
-            if op == "count":
-                value = len(frame) if series is None else series.count()
-            elif op == "distinct_count":
-                value = series.nunique(dropna=True)
-            elif op == "percentage":
-                value = float(series.eq(metric["value"]).fillna(False).sum() / len(frame) * 100) if len(frame) else None
-            elif series.dropna().empty:
-                value = None
-            else:
-                try:
-                    value = getattr(series, op)()
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"Cannot calculate {op} for {col!r}.") from exc
-            row[name] = _plain(value)
-        rows.append(row)
+        parts = work.groupby(group_cols, dropna=False, sort=False, observed=True) if group_cols else [((), work)]
+        rows = []
+        for key, frame in parts:
+            key = (key,) if len(group_cols) == 1 else key if isinstance(key, tuple) else (key,)
+            row = dict(zip(group_cols, map(_plain, key)))
+            for metric, name in zip(metrics, names):
+                op, col = metric["op"], metric.get("column")
+                series = frame[col] if col is not None else None
+                if op == "count":
+                    value = len(frame) if series is None else series.count()
+                elif op == "distinct_count":
+                    value = series.nunique(dropna=True)
+                elif op == "percentage":
+                    value = float(series.eq(metric["value"]).fillna(False).sum() / len(frame) * 100) if len(frame) else None
+                elif series.dropna().empty:
+                    value = None
+                else:
+                    try:
+                        value = getattr(series, op)()
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"Cannot calculate {op} for {col!r}.") from exc
+                row[name] = _plain(value)
+            rows.append(row)
     sort = spec.get("sort")
     if sort is not None:
         if not isinstance(sort, dict) or sort.get("column") not in group_cols + names:
@@ -255,9 +285,11 @@ def format_query_result(result):
     spec = result["spec"]
     percentages = {m.get("alias") or f"percentage({m.get('column') or 'rows'})"
                    for m in spec.get("aggregations", []) if m["op"] == "percentage"}
+    rows = result["rows"]
+    shown_rows = rows[:MAX_FORMATTED_QUERY_ROWS]
     lines = ["- " + ", ".join(
         f"{key}: {display(value)}{'%' if key in percentages and value is not None else ''}"
-        for key, value in row.items()) for row in result["rows"]]
+        for key, value in row.items()) for row in shown_rows]
     methods = [f"{m['op']}({m.get('column') or 'rows'})" for m in spec.get("aggregations", [])]
     lead = []
     metrics = spec.get("aggregations", [])
@@ -271,15 +303,30 @@ def format_query_result(result):
                 lead.append(f"The {metric['op'].replace('_', ' ')} of {metric.get('column') or 'rows'} "
                             f"is {display(value)}{suffix}, based on {result['matched_rows']:,} matching rows.")
         elif (spec.get("group_by") or spec.get("date_group")) and len(result["rows"]) > 1:
-            numeric_rows = [r for r in result["rows"] if isinstance(r.get(key), (int, float))]
-            if len(numeric_rows) > 1:
-                high = max(numeric_rows, key=lambda r: r[key])
-                low = min(numeric_rows, key=lambda r: r[key])
+            high = low = None
+            numeric_count = 0
+            for row in rows:
+                value = row.get(key)
+                if not isinstance(value, (int, float)):
+                    continue
+                numeric_count += 1
+                if high is None or value > high[key]:
+                    high = row
+                if low is None or value < low[key]:
+                    low = row
+            if numeric_count > 1:
                 groups = spec.get("group_by") or [spec["date_group"]["column"]]
                 high_label = ", ".join(str(high.get(group)) for group in groups)
                 low_label = ", ".join(str(low.get(group)) for group in groups)
-                lead.append(f"Among the displayed groups, {high_label} has the highest {key} "
+                scope = ("Among the displayed groups" if len(rows) <= len(shown_rows)
+                         else f"Across {numeric_count:,} groups with numeric values")
+                lead.append(f"{scope}, {high_label} has the highest {key} "
                             f"({display(high[key])}) and {low_label} the lowest ({display(low[key])}).")
     if methods:
         lines.append("Calculated using " + ", ".join(methods) + ".")
+    if len(rows) > len(shown_rows):
+        lines.append(
+            f"Showing the first {len(shown_rows):,} of {len(rows):,} result rows; "
+            "add sorting and a limit to focus the output."
+        )
     return "\n".join(lead + lines)

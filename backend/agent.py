@@ -60,6 +60,7 @@ from tools.runtime_contract_mapping import (
 )
 
 logger = logging.getLogger(__name__)
+MAX_STORED_QUERY_ROWS = 100
 
 BUSY_MESSAGE = (
     "The language model is not responding right now (it may be busy or rate-limited). "
@@ -484,7 +485,7 @@ def _run_question(chat: dict, question: str):
                     validate_runtime_result(contract_mapping, evidence)
                 except (TypeError, ValueError) as exc:
                     raise ContractError("Runtime query result does not satisfy its validated plan.") from exc
-            chat["last_query"] = result
+            chat["last_query"] = _bounded_query_result(result)
             reply_text = format_query_result(result)
         except ContractError:
             chat.pop("last_query", None)
@@ -541,10 +542,17 @@ def _run_question(chat: dict, question: str):
             chart_data = chat["df"]
             arguments = dict(arguments)
             if arguments.pop("use_last_query", False):
-                previous_rows = chat.get("last_result_table")
-                if not previous_rows:
-                    previous_query = chat.get("last_query")
-                    previous_rows = previous_query.get("rows") if previous_query else None
+                previous_query = chat.get("last_query")
+                latest_context = chat.get("last_analysis_context") or {}
+                if (previous_query and previous_query.get("truncated")
+                        and latest_context.get("tool") == "query_dataset"):
+                    # The session keeps only a preview. Re-run its validated spec
+                    # against the unchanged session frame for a complete chart.
+                    previous_rows = execute_query(chat["df"], previous_query["spec"])["rows"]
+                else:
+                    previous_rows = chat.get("last_result_table")
+                    if not previous_rows:
+                        previous_rows = previous_query.get("rows") if previous_query else None
                 if not previous_rows:
                     raise ValueError("There is no previous calculated result to chart.")
                 chart_data = pd.DataFrame(previous_rows)
@@ -626,9 +634,18 @@ def _presentation_table(tool: str, result) -> dict | None:
     return {"rows": _json_safe(rows[:100]), "total_rows": len(rows), "truncated": len(rows) > 100}
 
 
+def _bounded_query_result(result: dict) -> dict:
+    """Retain only a UI/chart-sized query preview in long-lived session state."""
+    rows = result.get("rows")
+    if not isinstance(rows, list) or len(rows) <= MAX_STORED_QUERY_ROWS:
+        return result
+    return {**result, "rows": rows[:MAX_STORED_QUERY_ROWS], "total_rows": len(rows), "truncated": True}
+
+
 def _record_analysis(chat: dict, question: str, tool: str, result, answer: str, table: dict | None):
     history = chat.setdefault("analysis_history", [])
-    safe_result = _json_safe(result)
+    retained_result = _bounded_query_result(result) if tool == "query_dataset" and isinstance(result, dict) else result
+    safe_result = _json_safe(retained_result)
     entry = {
         "question": question,
         "tool": tool,

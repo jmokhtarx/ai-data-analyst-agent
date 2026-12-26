@@ -182,3 +182,35 @@ def test_report_generators_use_unique_paths_without_overwriting(report_data):
     assert first != second
     assert first.read_bytes() == first_bytes
     assert second.stat().st_size > 0
+
+
+def test_very_long_dataset_name_does_not_break_report_export(report_data):
+    profile, analysis = report_data
+    output = Path(report_generator.generate_pdf_report("dataset-" + "x" * 300, profile, analysis, []))
+    assert output.is_file()
+    assert len(output.name) < 120
+
+
+@pytest.mark.parametrize("fmt", ["pdf", "docx"])
+def test_failed_report_write_removes_partial_artifact(report_data, monkeypatch, fmt):
+    profile, analysis = report_data
+
+    def fail_write(self, path):
+        Path(path).write_bytes(b"partial")
+        raise OSError("simulated output failure")
+
+    if fmt == "pdf":
+        monkeypatch.setattr(report_generator.FPDF, "output", fail_write)
+        generate = report_generator.generate_pdf_report
+    else:
+        class FailingDocument:
+            def add_heading(self, *_args, **_kwargs): pass
+            def add_paragraph(self, *_args, **_kwargs): pass
+            def save(self, path): fail_write(self, path)
+
+        monkeypatch.setattr(report_generator, "Document", FailingDocument)
+        generate = report_generator.generate_docx_report
+
+    with pytest.raises(OSError, match="simulated output failure"):
+        generate("failure.csv", profile, analysis, [])
+    assert not list(report_generator.REPORTS_DIR.glob("report_failure_*." + fmt))

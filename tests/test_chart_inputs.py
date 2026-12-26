@@ -59,6 +59,21 @@ def test_empty_dataframe(chart_dir):
         chart_tools.create_chart(pd.DataFrame(), "bar")
 
 
+def test_very_long_column_names_do_not_break_chart_export(chart_dir):
+    column = "Long metric " + ("x" * 300)
+    result = chart_tools.create_chart(pd.DataFrame({column: [1, 2, 3]}), "histogram", column)
+    assert Path(result["path"]).is_file()
+    assert len(Path(result["path"]).name) < 150
+
+
+def test_filename_argument_cannot_escape_chart_directory(chart_dir):
+    result = chart_tools.create_chart(
+        pd.DataFrame({"x": [1, 2, 3]}), "histogram", "x", filename="../" + "z" * 300
+    )
+    assert Path(result["path"]).parent == chart_dir
+    assert len(Path(result["path"]).name) < 150
+
+
 def test_histogram_uses_explicit_x(data, chart_dir, monkeypatch):
     captured = []
     original = Axes.hist

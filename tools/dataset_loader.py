@@ -182,7 +182,12 @@ def _read_source(path: Path, suffix: str) -> pd.DataFrame:
             # Keep blank records so they can be counted rather than silently skipped.
             return pd.read_csv(path, skip_blank_lines=False, on_bad_lines="error")
         if suffix in (".xlsx", ".xls"):
-            return pd.read_excel(path)
+            with pd.ExcelFile(path) as workbook:
+                if workbook.sheet_names:
+                    header = workbook.parse(workbook.sheet_names[0], header=None, nrows=1)
+                    if not header.empty:
+                        _validate_unique_headers(header.iloc[0].tolist(), path.name)
+                return workbook.parse(workbook.sheet_names[0]) if workbook.sheet_names else pd.DataFrame()
     except DatasetLoadError:
         raise
     except Exception as exc:
@@ -205,6 +210,7 @@ def _validate_csv_record_widths(path: Path) -> None:
             header = next(records, None)
             if header is None:
                 raise DatasetLoadError("The CSV file is empty.", code="empty_dataset")
+            _validate_unique_headers(header, path.name)
             expected = len(header)
             for record_number, row in enumerate(records, start=2):
                 if not row:  # A physically blank line is counted as an empty record by pandas.
@@ -225,6 +231,27 @@ def _validate_csv_record_widths(path: Path) -> None:
             code="malformed_file",
             structural_problems=(issue,),
         ) from exc
+
+
+def _validate_unique_headers(headers, source_name: str) -> None:
+    """Reject exact duplicate source labels instead of accepting pandas' silent renaming."""
+    seen = set()
+    duplicates = []
+    for header in headers:
+        if pd.isna(header):
+            continue
+        key = (type(header).__name__, str(header))
+        if key in seen and str(header) not in duplicates:
+            duplicates.append(str(header))
+        seen.add(key)
+    if duplicates:
+        labels = ", ".join(repr(item) for item in duplicates[:10])
+        raise DatasetLoadError(
+            f"Dataset '{Path(source_name).name}' has duplicate column name(s): {labels}. "
+            "Rename the source columns so each is unique.",
+            code="duplicate_columns",
+            structural_problems=tuple(f"duplicate_column={item}" for item in duplicates),
+        )
 
 
 def _repeated_header_mask(df: pd.DataFrame) -> pd.Series:
