@@ -94,3 +94,20 @@ def test_high_cardinality_text_column_can_be_plotted_as_counts(chart_dir):
     result = chart_tools.create_chart(frame, "bar", "Reference")
     assert result["y_column"] is None
     assert Path(result["path"]).is_file()
+
+
+@pytest.mark.parametrize("other_position", [2, 14])
+def test_high_cardinality_other_category_is_combined_without_duplicate_label(other_position):
+    labels = [f"category-{index}" for index in range(15)]
+    labels[other_position] = "Other"
+    counts = pd.Series(range(100, 85, -1), index=labels)
+
+    limited = chart_tools._limit_categories(counts, 12)
+
+    assert len(limited) == (12 if other_position < 12 else 13)
+    assert limited.index.is_unique
+    expected_other = counts.iloc[12:].sum()
+    if other_position < 12:
+        expected_other += counts.loc["Other"]
+    assert limited["Other"] == expected_other
+    assert limited.sum() == counts.sum()

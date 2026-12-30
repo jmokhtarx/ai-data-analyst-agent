@@ -98,9 +98,10 @@ You have access to these tools:
      - x_column: name of the column for the x-axis (not needed for heatmap)
      - y_column: name of the numeric column for the y-axis; optional for a categorical count bar, omit for histogram and heatmap
      - use_last_query: true only when charting a previous calculated result; use its output column names.
-   - Use "heatmap" when the user asks about correlation, relationships between
-     numeric variables, or "how strongly X relates to Y" across many variables at once.
-   - Use "scatter" for relationship between two specific numeric columns.
+   - Use "heatmap" only when the user explicitly asks to visualize a correlation
+     matrix or relationships among multiple numeric variables.
+   - Use "scatter" only when the user explicitly asks to visualize a relationship
+     between two specific numeric columns.
    - Use "pie" for share/percentage breakdown of a category.
 
 4. chat
@@ -203,7 +204,7 @@ Chart type selection is important - match the request to the RIGHT chart_type:
 - "distribution of X", "spread of X" -> histogram
 - "X vs Y", "relationship between X and Y", "scatter" -> scatter (x_column and y_column both numerical)
 - "percentage", "share", "proportion", "breakdown of X" -> pie (x_column categorical, y_column numerical)
-- "correlation", "how are X, Y, Z related", "correlation matrix/heatmap", "relationships between all the numbers" -> heatmap (no x_column/y_column needed)
+- "plot a correlation matrix", "show a heatmap of numeric relationships" -> heatmap (no x_column/y_column needed)
 - When the user's chart intent is clear but the data-driven type is not, omit chart_type so the application can infer it deterministically.
 - For a categorical column by itself, use a bar chart of record counts; do not pair it with an unrelated numeric column.
 
@@ -393,6 +394,14 @@ Which tool should be called next? Respond with ONLY the JSON object.
 
     if not isinstance(decision, dict) or "tool" not in decision:
         raise PlannerResponseError("Planner response did not include a tool decision.")
+
+    supported_tools = {
+        "profile_dataset", "analyze_dataset", "create_chart", "chat", "query_dataset",
+        "clarify", "dataset_overview", "advanced_analysis", "analyze_relationships",
+        "analyze_drivers", "dataset_insights", "unsupported_analysis",
+    }
+    if not isinstance(decision["tool"], str) or decision["tool"] not in supported_tools:
+        raise PlannerResponseError("Planner response selected an unsupported tool.")
 
     decision.setdefault("arguments", {})
     if not isinstance(decision["arguments"], dict):

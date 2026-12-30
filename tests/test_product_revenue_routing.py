@@ -17,6 +17,7 @@ from tools.dataset_loader import profile_dataset
     "What percentage of revenue does each product contribute?",
     "Rank products by estimated revenue.",
     "Show the top 2 products by revenue and their contribution percentage.",
+    "For the current dataset, show which Products contribute most to estimated revenue.",
 ])
 def test_product_revenue_in_streamlit(monkeypatch, question):
     df = pd.DataFrame({"Product": ["A", "B", "A", "C", "D", None, "B"],

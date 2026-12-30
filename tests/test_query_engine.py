@@ -77,6 +77,62 @@ def test_vectorized_group_metrics_match_pandas_with_missing_keys_and_values():
                 assert actual[key][column] == pytest.approx(row[column])
 
 
+def test_vectorized_multiple_group_columns_and_supported_metrics_match_pandas():
+    frame = pd.DataFrame({
+        "region": ["East", "East", "East", "West", "West", None],
+        "channel": ["A", "A", "B", "A", "B", "A"],
+        "amount": [10.0, None, 30.0, 20.0, 40.0, 50.0],
+        "label": ["x", "x", "y", "x", None, "y"],
+    })
+    metrics = [
+        {"op": "sum", "column": "amount", "alias": "sum"},
+        {"op": "mean", "column": "amount", "alias": "mean"},
+        {"op": "median", "column": "amount", "alias": "median"},
+        {"op": "min", "column": "amount", "alias": "min"},
+        {"op": "max", "column": "amount", "alias": "max"},
+        {"op": "std", "column": "amount", "alias": "std"},
+        {"op": "count", "column": "amount", "alias": "valid"},
+        {"op": "count", "alias": "rows"},
+        {"op": "distinct_count", "column": "label", "alias": "distinct"},
+    ]
+    actual = execute_query(frame, {"group_by": ["region", "channel"], "aggregations": metrics})["rows"]
+    actual_by_key = {(row["region"], row["channel"]): row for row in actual}
+    expected_by_key = {}
+    for key, group in frame.groupby(["region", "channel"], dropna=False, sort=False, observed=True):
+        normalized_key = tuple(None if pd.isna(value) else value for value in key)
+        values = group["amount"]
+        expected_by_key[normalized_key] = {
+            "sum": values.sum(min_count=1), "mean": values.mean(), "median": values.median(),
+            "min": values.min(), "max": values.max(), "std": values.std(),
+            "valid": values.count(), "rows": len(group), "distinct": group["label"].nunique(dropna=True),
+        }
+
+    assert set(actual_by_key) == set(expected_by_key)
+    for key, expected in expected_by_key.items():
+        for metric, value in expected.items():
+            if pd.isna(value):
+                assert actual_by_key[key][metric] is None
+            else:
+                assert actual_by_key[key][metric] == pytest.approx(value)
+
+
+def test_multi_group_percentage_uses_each_full_group_denominator():
+    frame = pd.DataFrame({
+        "region": ["East", "East", "East", "West", "West", None],
+        "channel": ["A", "A", "B", "A", "B", "A"],
+        "status": ["Done", None, "Done", "Open", "Done", "Done"],
+    })
+    result = execute_query(frame, {
+        "group_by": ["region", "channel"],
+        "aggregations": [{"op": "percentage", "column": "status", "value": "Done", "alias": "done_pct"}],
+    })
+    actual = {(row["region"], row["channel"]): row["done_pct"] for row in result["rows"]}
+    for key, group in frame.groupby(["region", "channel"], dropna=False, sort=False, observed=True):
+        normalized_key = tuple(None if pd.isna(value) else value for value in key)
+        expected = group["status"].eq("Done").fillna(False).sum() / len(group) * 100
+        assert actual[normalized_key] == pytest.approx(expected)
+
+
 def test_tuple_valued_single_group_key_is_not_split_into_multiple_keys():
     frame = pd.DataFrame({"group": pd.Series([("A", 1), ("A", 1), ("B", 2)], dtype=object),
                           "value": [2, 3, 7]})

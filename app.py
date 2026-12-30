@@ -689,9 +689,8 @@ else:
         render_message(message)
 
     if active_chat.get("overview_pending"):
-        with st.chat_message("assistant"):
-            with st.spinner("Writing an overview of the dataset..."):
-                add_overview(active_chat)
+        with st.chat_message("assistant"), st.spinner("Writing an overview of the dataset..."):
+            add_overview(active_chat)
         st.rerun()
 
     question = st.chat_input("Ask a question about your data...")

@@ -159,6 +159,17 @@ def _safe_file_component(value, fallback: str, directory: Path, extension: str) 
     return (component or fallback)[:budget].rstrip("_") or fallback
 
 
+def _save_figure(fig, output_path: Path) -> None:
+    """Save a chart and always release its figure, removing failed partial output."""
+    try:
+        fig.savefig(output_path, dpi=140, facecolor=BG_COLOR)
+    except BaseException:
+        output_path.unlink(missing_ok=True)
+        raise
+    finally:
+        plt.close(fig)
+
+
 def _resolve_column(df: pd.DataFrame, requested, kind: str):
     if requested is None:
         return _pick_default_column(df, kind)
@@ -235,6 +246,9 @@ def _limit_categories(grouped: pd.Series, max_categories: int) -> pd.Series:
         return grouped
     top = grouped.iloc[:max_categories]
     other_sum = grouped.iloc[max_categories:].sum()
+    if "Other" in top.index:
+        other_sum += top.loc["Other"]
+        top = top.drop(index="Other")
     top = pd.concat([top, pd.Series({"Other": other_sum})])
     return top
 
@@ -320,8 +334,7 @@ def create_chart(
         output_name = _safe_file_component(filename or "heatmap_correlation", "heatmap_correlation",
                                            CHARTS_DIR, ".png")
         output_path = CHARTS_DIR / f"{output_name}_{unique_suffix}.png"
-        fig.savefig(output_path, dpi=140, facecolor=BG_COLOR)
-        plt.close(fig)
+        _save_figure(fig, output_path)
 
         return {"path": str(output_path), "chart_type": "heatmap", "x_column": None, "y_column": None}
 
@@ -492,8 +505,7 @@ def create_chart(
         f"_{resolved_y}" if resolved_y and chart_type != "histogram" else ""
     ), chart_type, CHARTS_DIR, ".png")
     output_path = CHARTS_DIR / f"{output_name}_{unique_suffix}.png"
-    fig.savefig(output_path, dpi=140, facecolor=BG_COLOR)
-    plt.close(fig)
+    _save_figure(fig, output_path)
 
     return {
         "path": str(output_path),

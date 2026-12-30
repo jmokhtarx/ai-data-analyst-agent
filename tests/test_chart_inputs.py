@@ -59,6 +59,13 @@ def test_empty_dataframe(chart_dir):
         chart_tools.create_chart(pd.DataFrame(), "bar")
 
 
+def test_heatmap_generates_from_two_numeric_columns(chart_dir):
+    frame = pd.DataFrame({"first metric": [1, 2, 3, 4, 1], "second metric": [4, 3, 2, 1, 4]})
+    result = chart_tools.create_chart(frame, "heatmap")
+    assert result["chart_type"] == "heatmap"
+    assert Path(result["path"]).is_file()
+
+
 def test_very_long_column_names_do_not_break_chart_export(chart_dir):
     column = "Long metric " + ("x" * 300)
     result = chart_tools.create_chart(pd.DataFrame({column: [1, 2, 3]}), "histogram", column)
@@ -72,6 +79,28 @@ def test_filename_argument_cannot_escape_chart_directory(chart_dir):
     )
     assert Path(result["path"]).parent == chart_dir
     assert len(Path(result["path"]).name) < 150
+
+
+@pytest.mark.parametrize("chart_type", ["bar", "heatmap"])
+def test_failed_chart_write_closes_figure_and_removes_partial_file(chart_type, chart_dir, monkeypatch):
+    from matplotlib import pyplot as plt
+
+    frame = (pd.DataFrame({"Group": ["A", "B", "A"], "Value": [1, 2, 3]})
+             if chart_type == "bar" else
+             pd.DataFrame({"First": [1, 2, 3, 4, 1], "Second": [4, 3, 2, 1, 4]}))
+    open_figures = set(plt.get_fignums())
+
+    def fail_after_partial_write(_figure, path, **_kwargs):
+        Path(path).write_bytes(b"partial")
+        raise OSError("simulated chart write failure")
+
+    monkeypatch.setattr(chart_tools.plt.Figure, "savefig", fail_after_partial_write)
+    with pytest.raises(OSError, match="simulated chart write failure"):
+        chart_tools.create_chart(frame, chart_type, "Group" if chart_type == "bar" else None,
+                                 "Value" if chart_type == "bar" else None)
+
+    assert set(plt.get_fignums()) == open_figures
+    assert not list(chart_dir.glob("*.png"))
 
 
 def test_histogram_uses_explicit_x(data, chart_dir, monkeypatch):

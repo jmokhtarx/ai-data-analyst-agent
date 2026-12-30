@@ -1,14 +1,16 @@
 """Error categories at the user-facing answer_question boundary."""
 
+import json
+
 import pandas as pd
 import pytest
 
 from backend import agent, session
+from tools import planner
 from tools.analysis_tools import analyze_dataset
 from tools.analytical_validation import ContractError
 from tools.dataset_loader import profile_dataset
 from tools.llm_client import LLMError
-from tools import planner
 from tools.planner import PlannerResponseError
 
 
@@ -48,6 +50,24 @@ def test_malformed_llm_planner_text_raises_sanitized_planner_error(monkeypatch):
     with pytest.raises(PlannerResponseError) as captured:
         planner.plan_next_action("Hello, can you help?", {"columns_profile": []})
     assert raw_reply not in str(captured.value)
+
+
+@pytest.mark.parametrize("tool", ["unknown_tool", "", None, 7, [], {}])
+def test_unknown_or_malformed_planner_tool_is_rejected_at_planner_boundary(monkeypatch, tool):
+    monkeypatch.setattr(planner, "ask_llm", lambda *_args, **_kwargs: json.dumps({
+        "tool": tool, "arguments": {},
+    }))
+    with pytest.raises(PlannerResponseError, match="unsupported tool"):
+        planner.plan_next_action("Show transactions with Revenue above 100", {"columns_profile": []})
+
+
+def test_unknown_planner_tool_returns_sanitized_planner_error_to_user(monkeypatch):
+    chat = make_chat()
+    monkeypatch.setattr(agent, "analytical_action", lambda _question: None)
+    monkeypatch.setattr(planner, "ask_llm", lambda *_args, **_kwargs: '{"tool":"invented_tool","arguments":{}}')
+    reply = ask(chat)
+    assert reply["content"] == agent.PLANNER_ERROR_MESSAGE
+    assert "invented_tool" not in reply["content"]
 
 
 def test_llm_provider_error_keeps_busy_message(monkeypatch):

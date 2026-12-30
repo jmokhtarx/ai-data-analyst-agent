@@ -1,0 +1,12 @@
+# Runtime dependencies; versions match the verified Python 3.14.6 environment.
+streamlit==1.63.0
+pandas==3.0.5
+numpy==2.5.2
+matplotlib==3.11.1
+requests==2.34.2
+python-dotenv==1.2.4
+fpdf2==2.8.8
+python-docx==1.2.0
+openpyxl==3.1.5
+scipy==1.18.1
+xlrd>=2.0.1

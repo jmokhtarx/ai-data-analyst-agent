@@ -9,15 +9,14 @@ unit tests later once the project structure stabilizes.
 import sys
 from pathlib import Path
 
-
 # Allow running this file directly (python tools/test_loader.py) by adding
 # the project root to the path, so "from tools.dataset_loader import ..." works
 # even if you're not running it as a package.
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
-from tools.dataset_loader import load_dataset, profile_dataset
 from tools.analysis_tools import analyze_dataset
 from tools.chart_tools import create_chart
+from tools.dataset_loader import load_dataset, profile_dataset
 
 
 def main():

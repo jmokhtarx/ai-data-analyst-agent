@@ -32,7 +32,27 @@ def is_product_revenue_question(question):
         return False
     # Leave filtered or time-limited requests to the query planner.
     return not re.search(r"\b(where|between|during|since|after|before|excluding|filtered|last)\b|"
-                         r"\b(?:in|for)\s+(?!(?:the|this) (?:data|dataset)\b|terms of\b)", text)
+                         r"\b(?:in|for)\s+(?!(?:(?:the|this|my) )?current (?:data|dataset)\b|"
+                         r"(?:the|this|my) (?:data|dataset)\b|terms of\b)", text)
+
+
+def is_total_revenue_question(question):
+    """Recognize an ungrouped, unfiltered request for total revenue or sales."""
+    text = question.lower()
+    if re.search(r"\b(products?|items?|skus?|regions?|categories|customers?)\b", text):
+        return False
+    if re.search(r"\b(by|across|per|each|group(?:ed)?|rank(?:ing|ed)?|top|bottom)\b", text):
+        return False
+    if re.search(r"\b(where|between|during|since|after|before|excluding|filtered|last|and|or|versus)\b", text):
+        return False
+    if re.search(r"\b(?:for|in|on|from|with)\s+(?!(?:(?:the|this|my|current)\s+)*(?:data|dataset)\b)", text):
+        return False
+    return bool(re.search(
+        r"\b(?:total|overall|sum(?:\s+of)?)\s+(?:recorded\s+)?(?:revenue|sales)\b|"
+        r"\b(?:revenue|sales)\s+(?:total|overall)\b|"
+        r"\bhow\s+much\s+(?:revenue|sales)\b",
+        text,
+    ))
 
 
 def analytical_intent(question):
@@ -40,7 +60,7 @@ def analytical_intent(question):
     text = question.lower().strip()
     if re.search(r"\b(chart|plot|graph|visuali[sz]e|heatmap|scatter)\b", text):
         return None
-    if re.search(r"\b(forecast|forecasting|predict|prediction|causation|causal)\b", text):
+    if re.search(r"\b(forecast|forecasting|predict|prediction|causation|causal|causality|cause|causes|caused|causing)\b", text):
         return "unsupported"
     if re.search(r"\b(relationship|relationships|related|correlation|correlations|association|associated|correlate)\b", text):
         return "relationships"
@@ -403,9 +423,7 @@ def _profile_insights(df, profile):
     return {"findings": findings, "evidence": evidence}
 
 
-def _business_roles(profile):
-    """Recognize explicit metric names conservatively; ambiguous fields stay unassigned."""
-    aliases = {
+_BUSINESS_ROLE_ALIASES = {
         "product": {"product", "product name", "item", "item name", "sku"},
         "quantity": {"quantity", "qty", "quantity ordered", "quantity sold", "units sold", "units ordered"},
         "price": {"price", "price each", "unit price", "price per unit"},
@@ -413,14 +431,31 @@ def _business_roles(profile):
         "order": {"order id", "order number", "order no", "order identifier"},
         "date": {"order date", "transaction date", "sale date", "sales date", "date"},
         "region": {"region", "sales region", "state", "province", "country", "city"},
-    }
+}
+
+
+def _business_columns(profile, role):
+    names = _BUSINESS_ROLE_ALIASES[role]
+    return [c["name"] for c in profile["columns_profile"]
+            if re.sub(r"[^\w]+", " ", str(c["name"]).lower().replace("_", " ")).strip() in names]
+
+
+def _business_roles(profile):
+    """Recognize explicit metric names conservatively; ambiguous fields stay unassigned."""
     roles = {}
-    for role, names in aliases.items():
-        matches = [c["name"] for c in profile["columns_profile"]
-                   if re.sub(r"[^\w]+", " ", str(c["name"]).lower().replace("_", " ")).strip() in names]
+    for role in _BUSINESS_ROLE_ALIASES:
+        matches = _business_columns(profile, role)
         if len(matches) == 1:
             roles[role] = matches[0]
     return roles
+
+
+def is_estimated_total_revenue_question(question, profile):
+    """Use the deterministic estimate only when revenue is absent but its inputs exist."""
+    if not is_total_revenue_question(question):
+        return False
+    roles = _business_roles(profile)
+    return not _business_columns(profile, "revenue") and {"quantity", "price"} <= set(roles)
 
 
 def _region_values(df, roles):
@@ -452,12 +487,13 @@ def _quality_columns(profile):
     return {item["column"]: item for item in quality.get("columns", [])}
 
 
-def _business_metrics(df, roles):
+def _business_metrics(df, roles, profile):
     metrics = pd.DataFrame(index=df.index)
     for key in ("quantity", "price", "revenue"):
         if key in roles:
             metrics[key] = _clean(df[roles[key]], "numerical").astype("Float64")
-    estimated = "revenue" not in metrics and {"quantity", "price"} <= set(metrics.columns)
+    estimated = (not _business_columns(profile, "revenue")
+                 and {"quantity", "price"} <= set(metrics.columns))
     if estimated:
         metrics["revenue"] = (metrics["quantity"] * metrics["price"]).replace([np.inf, -np.inf], pd.NA)
     return metrics, estimated
@@ -471,7 +507,7 @@ def _product_revenue_totals(metrics, products):
 def product_revenue_analysis(df, profile, question):
     """Rank products using the same revenue metric and grouping as business insights."""
     roles = _business_roles(profile)
-    metrics, estimated = _business_metrics(df, roles)
+    metrics, estimated = _business_metrics(df, roles, profile)
     if "product" not in roles or "revenue" not in metrics:
         return {"product_revenue_error": "Please identify the product and revenue columns, or the quantity and unit-price columns."}
     grouped = _product_revenue_totals(metrics, df[roles["product"]])
@@ -503,6 +539,31 @@ def product_revenue_analysis(df, profile, question):
             "ingestion_quality": profile.get("ingestion_quality")}
 
 
+def total_revenue_analysis(df, profile):
+    """Sum recorded or estimated line revenue using only valid source values."""
+    roles = _business_roles(profile)
+    metrics, estimated = _business_metrics(df, roles, profile)
+    revenue_columns = _business_columns(profile, "revenue")
+    if len(revenue_columns) > 1:
+        return {"total_revenue_error": "Multiple revenue columns were found. Please specify which to total."}
+    if "revenue" not in metrics:
+        return {"total_revenue_error": (
+            "I couldn't identify a revenue column or both a quantity and unit-price column. "
+            "Please specify the revenue measure to total."
+        )}
+
+    values = metrics["revenue"].dropna().astype(float)
+    if values.empty:
+        return {"total_revenue_error": "No valid revenue values are available to total."}
+    return {"total_revenue": {
+        "value": float(values.sum()),
+        "estimated": estimated,
+        "valid_rows": int(values.size),
+        "excluded_rows": int(len(df) - values.size),
+        "columns": ([roles["quantity"], roles["price"]] if estimated else [roles["revenue"]]),
+    }, "ingestion_quality": profile.get("ingestion_quality")}
+
+
 def _business_insights(df, profile):
     """Compute a short, ranked set of findings from explicitly identified business fields."""
     roles = _business_roles(profile)
@@ -512,7 +573,7 @@ def _business_insights(df, profile):
     if not product and region_values is None and not date:
         return None
 
-    metrics, estimated = _business_metrics(df, roles)
+    metrics, estimated = _business_metrics(df, roles, profile)
     label = "estimated line revenue" if estimated else "recorded revenue"
     findings, evidence, interpretations, next_steps = [], [], [], []
 
@@ -703,6 +764,8 @@ def dataset_insights(df, profile, question=""):
         return product_price_analysis(df, profile)
     if is_product_revenue_question(question):
         return product_revenue_analysis(df, profile, question)
+    if is_total_revenue_question(question):
+        return total_revenue_analysis(df, profile)
     if re.search(r"\b(outliers|unusual values)\b", question, re.IGNORECASE):
         review = _product_outlier_review(df, profile)
         if review:
@@ -711,6 +774,26 @@ def dataset_insights(df, profile, question=""):
 
 
 def format_insights(result):
+    if "total_revenue_error" in result:
+        return result["total_revenue_error"]
+    if "total_revenue" in result:
+        total = result["total_revenue"]
+        measure = "estimated line revenue" if total["estimated"] else "recorded revenue"
+        if total["estimated"]:
+            method = (f"Method: sum of {total['columns'][0]} × {total['columns'][1]} across "
+                      f"{total['valid_rows']:,} valid rows; values are in the dataset's price units.")
+        else:
+            method = (f"Method: sum of {total['columns'][0]} across "
+                      f"{total['valid_rows']:,} valid rows.")
+        lines = [
+            f"### Total {measure.title()}",
+            f"Total: {_business_number(total['value'])}.",
+            method,
+        ]
+        if total["excluded_rows"]:
+            lines.append(f"Excluded {total['excluded_rows']:,} rows with missing or invalid revenue inputs.")
+        lines.extend(_ingestion_quality_lines(result.get("ingestion_quality")))
+        return "\n".join(lines)
     if "price_analysis_error" in result:
         return result["price_analysis_error"]
     if "price_analysis" in result:

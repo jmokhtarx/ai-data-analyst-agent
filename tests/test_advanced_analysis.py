@@ -17,7 +17,7 @@ from tools.dataset_loader import (
     DatasetQualityEvidence,
     profile_dataset,
 )
-from tools.planner import PLANNER_INSTRUCTIONS
+from tools.planner import PLANNER_INSTRUCTIONS, TOOLS_DESCRIPTION
 
 
 @pytest.fixture
@@ -66,6 +66,30 @@ def test_missing_patterns_reports_joint_patterns(frame):
     patterns = {tuple(item["missing_columns"]): item["rows"] for item in result.details["patterns"]}
     assert patterns[("Group",)] == 1
     assert patterns[("Date", "Value", "Label")] == 1
+
+
+def test_missing_pattern_ties_keep_first_seen_order_and_include_complete_rows():
+    frame = pd.DataFrame({
+        "first": [None, 1, None, 1],
+        "second": [1, None, None, 1],
+    })
+    result = execute_analysis(frame, validate_analysis_plan({"operation": "missing_patterns"}, frame))
+
+    assert result.details["patterns"] == [
+        {"missing_columns": ["first"], "rows": 1},
+        {"missing_columns": ["second"], "rows": 1},
+        {"missing_columns": ["first", "second"], "rows": 1},
+        {"missing_columns": [], "rows": 1},
+    ]
+
+
+def test_missing_patterns_handle_wide_frames():
+    frame = pd.DataFrame({f"column_{index}": [None, index] for index in range(50)})
+    result = execute_analysis(frame, validate_analysis_plan({"operation": "missing_patterns"}, frame))
+
+    assert result.details["rows_with_missing"] == 1
+    assert result.details["complete_rows"] == 1
+    assert result.details["patterns"][0]["missing_columns"] == list(frame.columns)
 
 
 def test_outlier_screen_uses_iqr_and_does_not_call_outlier_an_error(frame):
@@ -343,3 +367,5 @@ def test_planner_routing_policy_is_explicit_and_noncontradictory():
     assert "advanced_analysis missing_patterns" in PLANNER_INSTRUCTIONS
     assert "advanced_analysis trend/time_series" in PLANNER_INSTRUCTIONS
     assert "unsupported requests" in PLANNER_INSTRUCTIONS
+    assert "explicitly asks to visualize" in TOOLS_DESCRIPTION
+    assert '"how strongly X relates to Y" across many variables' not in TOOLS_DESCRIPTION

@@ -1,6 +1,24 @@
+# Local credentials. Keep the template available to Git.
 .env
+.env.*
+!.env.example
+
+# Local data and generated outputs
 data/
+charts/*.png
+reports/*.pdf
+reports/*.docx
 reports/*.mp4
+
+# Python environments and build/test artifacts
+.venv/
+venv/
 __pycache__/
+*.py[cod]
 .pytest_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/

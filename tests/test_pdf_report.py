@@ -72,6 +72,21 @@ def test_pdf_unsupported_glyphs_use_question_marks(report_data):
     assert path.stat().st_size > 0
 
 
+def test_arabic_report_encoding_is_explicit_for_pdf_and_docx(report_data):
+    profile, analysis = report_data
+    text = "Sales مبيعات"
+    messages = [{"role": "user", "content": text}, {"role": "assistant", "content": text}]
+    pdf_path = Path(report_generator.generate_pdf_report("arabic.csv", profile, analysis, messages))
+    docx_path = Path(report_generator.generate_docx_report("arabic.csv", profile, analysis, messages))
+
+    with fitz.open(pdf_path) as pdf:
+        pdf_text = "\n".join(page.get_text() for page in pdf)
+    docx_text = "\n".join(paragraph.text for paragraph in Document(docx_path).paragraphs)
+
+    assert "Sales ??????" in pdf_text  # Built-in Helvetica cannot encode or shape Arabic.
+    assert text in docx_text
+
+
 def test_report_exports_preserve_runtime_answer_and_labels(report_data):
     profile, analysis = report_data
     source_result = {
@@ -172,6 +187,26 @@ def test_pdf_and_docx_include_the_same_structured_evidence_quality_and_preparati
     for text in required:
         assert text in pdf_text
         assert text in docx_text
+
+
+def test_large_report_evidence_marks_truncated_table_in_both_formats(report_data):
+    profile, analysis = report_data
+    rows = [{"Region": f"Region {index}", "Revenue": index} for index in range(100)]
+    results = [{
+        "question": "Show revenue by region", "tool": "query_dataset",
+        "answer": "The query returned 150 groups.",
+        "result": {"matched_rows": 150, "spec": {"group_by": ["Region"],
+                    "aggregations": [{"op": "sum", "column": "Revenue", "alias": "Revenue"}]}},
+        "table": {"rows": rows, "total_rows": 150, "truncated": True},
+    }]
+    pdf_path = report_generator.generate_pdf_report("large.csv", profile, analysis, [], results)
+    docx_path = report_generator.generate_docx_report("large.csv", profile, analysis, [], results)
+    with fitz.open(pdf_path) as pdf:
+        pdf_text = "\n".join(page.get_text() for page in pdf)
+    docx_text = "\n".join(paragraph.text for paragraph in Document(docx_path).paragraphs)
+
+    assert "Evidence table limited to 100 of 150 rows." in pdf_text
+    assert "Evidence table limited to 100 of 150 rows." in docx_text
 
 
 def test_report_generators_use_unique_paths_without_overwriting(report_data):

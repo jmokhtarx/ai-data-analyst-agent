@@ -285,18 +285,39 @@ def _distribution(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
                         aggregation="numeric summary and deterministic square-root histogram; categorical frequency")
 
 
+def _missing_pattern_counts(work: pd.DataFrame) -> list[tuple[tuple[str, ...], int]]:
+    """Count row-wise missingness patterns with packed NumPy masks instead of row Series."""
+    missing = work.isna().to_numpy(dtype=bool)
+    if missing.shape[1] == 0:
+        return [((), len(work))] if len(work) else []
+
+    packed = np.ascontiguousarray(np.packbits(missing, axis=1))
+    keys = packed.view(np.dtype((np.void, packed.shape[1]))).reshape(-1)
+    _, first_rows, counts = np.unique(keys, return_index=True, return_counts=True)
+    order = np.lexsort((first_rows, -counts))[:10]
+    columns = tuple(map(str, work.columns))
+    return [
+        (tuple(column for column, is_missing in zip(columns, missing[first_rows[index]]) if is_missing),
+         int(counts[index]))
+        for index in order
+    ]
+
+
 def _missing_patterns(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
     if plan.columns:
         work = df.loc[:, list(plan.columns)]
     else:
         work = df
-    pattern = work.isna().apply(lambda row: tuple(str(c) for c, missing in row.items() if missing), axis=1)
-    counts = pattern.value_counts().head(10)
-    details = {"columns": [{"column": str(col), "missing": int(work[col].isna().sum()),
-                            "missing_percentage": float(work[col].isna().mean() * 100)} for col in work.columns],
-               "rows_with_missing": int(pattern.map(bool).sum()),
-               "complete_rows": int(pattern.map(lambda value: not value).sum()),
-               "patterns": [{"missing_columns": list(key), "rows": int(value)} for key, value in counts.items()]}
+    missing = work.isna()
+    missing_counts = missing.sum(axis=0)
+    row_has_missing = missing.any(axis=1)
+    pattern_counts = _missing_pattern_counts(work)
+    details = {"columns": [{"column": str(col), "missing": int(missing_counts.iloc[position]),
+                            "missing_percentage": float(missing_counts.iloc[position] / len(work) * 100)
+                            if len(work) else 0.0} for position, col in enumerate(work.columns)],
+               "rows_with_missing": int(row_has_missing.sum()),
+               "complete_rows": int(len(work) - row_has_missing.sum()),
+               "patterns": [{"missing_columns": list(key), "rows": value} for key, value in pattern_counts]}
     return _base_result(df, plan, details, columns=tuple(map(str, work.columns)),
                         aggregation="per-column missing counts and co-missing row patterns")
 

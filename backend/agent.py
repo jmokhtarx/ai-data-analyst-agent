@@ -29,6 +29,7 @@ from tools.analyst_insights import (
     driver_analysis,
     format_insights,
     format_relationships,
+    is_estimated_total_revenue_question,
     is_price_anomaly_question,
     relationship_analysis,
 )
@@ -426,6 +427,8 @@ def _run_question(chat: dict, question: str):
     # Explicit analytical questions must reach their text-producing tools even
     # if a general planner would choose an overview or a chart instead.
     decision = advanced_analysis_action(question, profile)
+    if decision is None and is_estimated_total_revenue_question(question, chat["profile"]):
+        decision = {"tool": "dataset_insights", "arguments": {}}
     if decision is None:
         decision = analytical_action(question)
     if decision is None:

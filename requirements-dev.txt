@@ -1,0 +1,8 @@
+-r requirements.txt
+
+# Test and lint tools.
+pytest==9.2.0
+ruff==0.17.6
+
+# PDF content assertions in the test suite.
+PyMuPDF==2.2

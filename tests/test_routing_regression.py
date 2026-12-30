@@ -109,8 +109,12 @@ def test_answer_question_dispatches_to_selected_text_analysis(chat, monkeypatch,
     assert tool == planner.analytical_action(question)["tool"]
 
 
-def test_unsupported_route_does_not_run_analysis(chat, monkeypatch):
-    question = "Can you forecast revenue?"
+@pytest.mark.parametrize("question", [
+    "Can you forecast revenue?",
+    "Did discounts cause revenue to increase?",
+    "Were the sales increases caused by discounts?",
+])
+def test_unsupported_route_does_not_run_analysis(chat, monkeypatch, question):
     assert planner.analytical_action(question)["tool"] == "unsupported_analysis"
     monkeypatch.setattr(agent, "plan_next_action", lambda *a, **k: pytest.fail("Unsupported route is deterministic"))
     monkeypatch.setattr(agent, "dataset_insights", lambda *a: pytest.fail("Must not run insights"))
